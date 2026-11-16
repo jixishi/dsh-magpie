@@ -1,6 +1,6 @@
 {
   "name": "dsh-magpie",
-  "version": "0.1.8",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Magpie gateway for DeepSeek Harness: auto-registers the gateway's models, shows key quota on the model selector, hides and orders models, registers the gateway's MCP servers, and opens the gateway console from the sidebar.",
