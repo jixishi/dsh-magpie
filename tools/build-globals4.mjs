@@ -16,6 +16,7 @@ import * as quotaImpl from './quota-impl.mjs'
 import * as uiImpl from './ui-impl.mjs'
 import * as ledImpl from './led-impl.mjs'
 import * as packImpl from './pack-impl.mjs'
+import * as quotaTableImpl from './quota-table-impl.mjs'
 import { maskModuleSource } from './mask-impl.mjs'
 
 const HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -55,7 +56,7 @@ for (const match of app.matchAll(/^(?:function|const|let|var)\s+([A-Za-z_$][\w$]
 const reserved = new Set(['break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'export', 'extends', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'return', 'super', 'switch', 'this', 'throw', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'await', 'async', 'enum', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'null', 'true', 'false'])
 
 // The allowance cards are written as ordinary functions in their own module.
-for (const [name, value] of Object.entries({ ...quotaImpl, ...uiImpl, ...ledImpl, ...packImpl })) {
+for (const [name, value] of Object.entries({ ...quotaImpl, ...uiImpl, ...ledImpl, ...packImpl, ...quotaTableImpl })) {
   if (typeof value === 'function') implementations[name] = String(value)
 }
 

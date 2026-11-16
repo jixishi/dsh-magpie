@@ -29,6 +29,9 @@ export function renderQuotas() {
   const rows = Array.isArray(window.quotas) ? window.quotas : []
   const head = document.getElementById('quotaHead')
   if (head !== null) head.hidden = rows.length === 0
+  // The reader may have asked for the table (the page's own second view); it
+  // owns the head's toggles and, when chosen, draws every allowance itself.
+  if (typeof accountQuotas === 'function' && accountQuotas()) return
   host.replaceChildren()
   // The endpoint answers one row per account; the console draws one card per provider.
   const groups = []
@@ -164,7 +167,7 @@ export function quotaWindow(window) {
   n.append(el('span', '', share ? count + ' ·' : count))
   if (share) n.append(' ', el('span', '', share))
   n.title = text
-  if (typeof setQuotaLeft === 'function') n.onclick = () => setQuotaLeft(!quotaLeft)
+  if (typeof setQuotaLeft === 'function') n.onclick = () => setQuotaLeft(!(window.__left === true))
   labels.append(el('span', 'quota-name', t(window.name || '')), n)
   wrap.append(labels)
 
@@ -251,6 +254,19 @@ export function to100(v) {
  * Ported from the console's quotaText; `__left` is the console's quotaLeft preference, false
  * by default (it shows what was used).
  */
+/**
+ * The console's used/left switch, shared by the cards and the table.
+ *
+ * `quotaText` reads `window.__left`; this flips it and redraws, so the two
+ * views never disagree about which way round the shares read. The official
+ * page also persists the choice; that is a nicety we drop rather than a state
+ * the reader can see go wrong.
+ */
+export function setQuotaLeft(on) {
+  window.__left = !!on
+  if (typeof renderQuotas === 'function') renderQuotas()
+}
+
 export function quotaText(w) {
   const window = w || {}
   if (window.unlimited) return t('Unlimited')
