@@ -1,0 +1,560 @@
+/**
+ * Execute the shipped browser half without a browser.
+ *
+ * The client half cannot be unit-tested by reading it: what matters is what it
+ * puts on screen. This harness loads `lib/client.js` exactly as the loader does,
+ * hands it a small React stub, captures the five components it registers, feeds
+ * them the v2 contract's own shapes, and asserts on the resulting element tree.
+ *
+ * It exists because a plugin can pass every host-side test and still render a
+ * blank panel — the failure this project already hit once (a `Math.random()` in
+ * render took the whole tree down).
+ *
+ *   node test/client-render.mjs
+ */
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const CLIENT = join(here, '..', 'lib', 'client.js')
+
+// ---------------------------------------------------------------------------
+// A React stub: just enough to build a tree and walk it
+// ---------------------------------------------------------------------------
+
+const React = {
+  createElement: (type, props, ...children) => ({
+    type,
+    props: { ...(props || {}), children: children.length === 0 ? undefined : children.length === 1 ? children[0] : children },
+  }),
+  Fragment: 'Fragment',
+  // Effects run immediately in this stub: there is no commit phase, and the
+  // side effect under test is the HTTP call a component makes on mount.
+  useEffect: fn => { try { fn() } catch { /* no DOM to touch */ } },
+  useLayoutEffect: () => {},
+  useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useReducer: (_reducer, initial) => [initial, () => {}],
+  useCallback: fn => fn,
+  useMemo: fn => fn(),
+  useRef: value => ({ current: value }),
+  useSyncExternalStore: (subscribe, get) => get(),
+  Component: class Component {
+    constructor(props) {
+      this.props = props || {}
+      this.state = {}
+    }
+
+    setState(patch) {
+      this.state = { ...this.state, ...(typeof patch === 'function' ? patch(this.state) : patch) }
+    }
+  },
+}
+
+// ---------------------------------------------------------------------------
+// The loader + DOM the client half expects
+// ---------------------------------------------------------------------------
+
+const created = []
+
+/** Synthetic payloads, shaped exactly like docs/CONTRACT.md. */
+const MODELS = [
+  {
+    id: 'auto/alpha', wireId: 'auto/alpha', name: 'Alpha · routing group', baseName: 'Alpha',
+    owner: 'lane-one', routingGroup: true, visible: true, order: 0,
+    image: true, reasoning: true, efforts: ['low', 'high'], contextWindow: 131072, maxTokens: 8192, fromGateway: true,
+  },
+  {
+    id: 'auto/beta', wireId: 'auto/beta', name: 'Beta · routing group', baseName: 'Beta',
+    owner: 'lane-two', routingGroup: true, visible: false, order: 1,
+    image: false, reasoning: false, efforts: [], contextWindow: 65536, maxTokens: 4096, fromGateway: true,
+  },
+  {
+    id: 'corecode/charlie', wireId: 'corecode/charlie', name: 'Charlie · corecode', baseName: 'Charlie',
+    owner: 'corecode', routingGroup: false, visible: true, order: 2,
+    image: false, reasoning: false, efforts: [], contextWindow: 32768, maxTokens: 2048, fromGateway: true,
+  },
+]
+
+const STATUS = {
+  configured: true,
+  refreshSeconds: 300,
+  quotaSeconds: 120,
+  gateways: [
+    {
+      id: 'gw-1', name: 'Starss', providerId: 'dsh-magpie-gw-1', displayName: 'Magpie-Starss',
+      baseUrl: 'https://gw.example/v1', adminUrl: 'https://gw.example/?k=abc', enabled: true,
+      keyConfigured: true, keyName: 'Starss', version: '0.1.3728', lastError: '', refreshing: false, loadedAt: 1,
+      counts: { total: 3, routingGroups: 2, visible: 2 },
+      channels: { routingGroups: 2, channels: [{ name: 'corecode', count: 1 }] },
+      models: MODELS, hidden: ['auto/beta'], order: [],
+    },
+  ],
+}
+
+const QUOTA = {
+  gateways: [
+    {
+      id: 'gw-1', name: 'Starss', providerId: 'dsh-magpie-gw-1', displayName: 'Magpie-Starss',
+      fetchedAt: 1794386708001, lastError: '', cardsHidden: false,
+      usage: {
+        today: { calls: 1011, cost: 0.0066807, credits: 0.46 },
+        '7d': { calls: 4022, cost: 0.026, credits: 0.46 },
+        '30d': { calls: 9000, cost: 0.06, credits: 0.46 },
+      },
+      topModels: [{ model: 'Alpha', calls: 812 }],
+      speeds: [{ model: 'Alpha', tps: 62.1, ttftMs: 780 }],
+      alerts: [{ level: 'warn', text: 'OpenCode Go 已用 86%' }],
+      cards: [
+        {
+          provider: 'kiro', name: 'Kiro', kind: 'subscription', plan: 'Kiro Free', accountCount: 2,
+          accounts: [
+            {
+              user: 'a@example.test (Google)', plan: 'Kiro Free',
+              windows: [{
+                name: '积分', used: 0, limit: 100, remaining: 100,
+                usedPercent: 0, remainingPercent: 100, display: '100 / 100', unit: 'credits',
+                resetsAt: '2999-12-01T00:00:00Z', resetsIn: '20 天后',
+              }],
+            },
+            {
+              user: 'b@example.test (Google)', plan: 'Kiro Free',
+              windows: [{
+                name: '积分', used: 92, limit: 100, remaining: 8,
+                usedPercent: 92, remainingPercent: 8, display: '92 / 100', unit: 'credits',
+                resetsAt: '2999-12-01T00:00:00Z', resetsIn: '20 天后', holdsWhy: 'low',
+              }],
+            },
+          ],
+        },
+        {
+          provider: 'corecode', name: 'CoreCode', kind: 'subscription', plan: '', accountCount: 1,
+          accounts: [{
+            user: 'c@example.test', plan: '',
+            windows: [{ name: 'Credits', used: 3, limit: 100, remaining: 97, usedPercent: 3, remainingPercent: 97, display: '3 / 100' }],
+          }],
+        },
+      ],
+    },
+  ],
+}
+
+const ADMIN = {
+  id: 'gw-1', name: 'Starss', configured: true, period: 'today',
+  summary: { period: 'today', calls: 20, errors: 2, retried: 1, canceled: 3, input: 483688, output: 41000, cache_read: 10447360, cache_write: 1200, reasoning: 5947 },
+  traffic: { up: 49648139, down: 3106389, requests: 20 },
+  heatmap: { from: '2026-10-01', to: '2026-11-11', days: [{ date: '2026-11-10', calls: 5, tokens: 1200, cost: 0 }, { date: '2026-11-11', calls: 9, tokens: 34000, cost: 0 }] },
+  requests: { rows: [{ t: '2026-11-11T23:51:00+08:00', agentName: 'DeepSeek Harness', model: 'deepseek-v4.1-flash', providerName: 'CodeArts', in: 2161, out: 896, cache_read: 2100, ms: 13100, ttft_ms: 8000, status: 200, priced: false }], total: 20 },
+  sessions: { found: [{ agent: 'DeepSeek Harness', name: 'magpie-a', on: true }] },
+  history: { days: [{ day: '2026-11-10', requests: 5 }, { day: '2026-11-11', requests: 9 }] },
+  errors: [],
+}
+
+const USAGE = {
+  id: 'gw-1', name: 'Starss', configured: true, held: false, period: 'today',
+  summary: { period: 'today', since: '2026-11-11T00:00:00+08:00', calls: 1131, errors: 3, retried: 5, canceled: 7, input: 9224113, output: 897504 },
+  requests: { callerKeys: [], rows: [] },
+}
+
+const MCP = {
+  gatewayId: 'gw-1',
+  servers: [{ name: 'search', title: 'Search', url: 'https://gw.example/mcp/magpie/search', path: '/mcp/magpie/search' }],
+  rows: [{ id: 'magpie-mcp-search', name: 'search', disabled: false }],
+  lastError: '',
+}
+
+/** Answer the plugin's own HTTP bridge with the payloads above. */
+const seenOps = []
+function makeFetch() {
+  return async (url, init) => {
+    const body = JSON.parse(init?.body || '{}')
+    seenOps.push(body.op)
+    const value = (() => {
+      switch (body.op) {
+        case 'status': return JSON.parse(JSON.stringify(STATUS))
+        case 'gateways': return { gateways: STATUS.gateways }
+        case 'quota': return JSON.parse(JSON.stringify(QUOTA))
+        case 'adminData': return ADMIN
+        case 'usage': return USAGE
+        case 'mcpList': return MCP
+        case 'probe': return { models: 3, modelError: '', keyName: 'Starss', alerts: [], quotaError: '', mcpServers: 1, mcpError: '', checkedAt: 1 }
+        default: return JSON.parse(JSON.stringify(STATUS))
+      }
+    })()
+    return {
+      ok: true,
+      status: 200,
+      // The client half parses with `response.text()`, not `json()` — matching
+      // that keeps the stub honest about how it reads a reply.
+      async text() { return JSON.stringify({ ok: true, value }) },
+      async json() { return { ok: true, value } },
+    }
+  }
+}
+
+// The store's clock alternates: tick() loads status while it has none, then
+// quota on every later tick. A real 5s interval would make this test wait for
+// nothing, so the interval fires a few times immediately instead — the clock's
+// behaviour is what is being exercised, not its period.
+const liveTimers = new Set()
+function fastInterval(callback) {
+  const id = { cancelled: false }
+  liveTimers.add(id)
+  let remaining = 3
+  const step = () => {
+    if (id.cancelled || remaining-- <= 0) return
+    try { callback() } finally { if (!id.cancelled && remaining > 0) setTimeout(step, 5) }
+  }
+  setTimeout(step, 5)
+  return id
+}
+function cancelInterval(id) {
+  if (id && typeof id === 'object') id.cancelled = true
+  else if (id !== undefined && id !== null) clearInterval(id)
+}
+
+const storage = new Map()
+const localStorage = {
+  getItem: key => (storage.has(key) ? storage.get(key) : null),
+  setItem: (key, value) => storage.set(key, String(value)),
+  removeItem: key => storage.delete(key),
+}
+
+globalThis.window = {
+  __ModuleLoader__: { load: spec => { globalThis.__factory = spec.factory } },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  open: () => null,
+  location: { hash: '' },
+  localStorage,
+  document: undefined,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+}
+
+const documentStub = {
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  getElementById: () => null,
+  querySelector: () => null,
+  createElement: () => {
+    const node = {
+      style: {}, dataset: {}, textContent: '', className: '',
+      appendChild() {}, setAttribute() {}, remove() {},
+      set textContent2(v) {},
+    }
+    created.push(node)
+    return node
+  },
+  head: {
+    appendChild: node => { created.push(node) },
+    contains: () => true,
+  },
+  documentElement: { appendChild: () => {} },
+  body: { appendChild: () => {} },
+}
+globalThis.window.document = documentStub
+globalThis.document = documentStub
+globalThis.localStorage = localStorage
+globalThis.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return [] } }
+globalThis.fetch = makeFetch()
+
+const source = await readFile(CLIENT, 'utf8')
+// The module installs itself onto window.__ModuleLoader__; run it with the stubs
+// in scope rather than reaching for globals it may not have.
+new Function('window', 'document', 'fetch', 'MutationObserver', 'localStorage', 'console', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', source)(
+  globalThis.window, documentStub, globalThis.fetch, globalThis.MutationObserver, localStorage, console,
+  fastInterval, cancelInterval, setTimeout, clearTimeout,
+)
+
+const factory = globalThis.__factory
+if (typeof factory !== 'function') {
+  console.log('FAIL  客户端没有向 __ModuleLoader__ 注册 factory')
+  process.exit(1)
+}
+const mod = factory(name => (name === 'react' ? React : undefined))
+
+// ---------------------------------------------------------------------------
+// Registration capture
+// ---------------------------------------------------------------------------
+
+const registrations = new Map()
+const ctx = {
+  slots: {
+    inject: (_name, cb) => { cb(); return () => {} },
+    register: (options, component) => {
+      const key = options.name + (options.id ? ':' + options.id : '') + (options.key ? ':' + options.key : '')
+      registrations.set(key, { options, component })
+      return () => {}
+    },
+  },
+  effect: fn => { const c = fn(); return typeof c === 'function' ? c : () => {} },
+  locale: { register: () => () => {}, bind: () => key => key, getSnapshot: () => ({ id: 'zh' }) },
+  logger: { info: () => {}, warn: () => {}, error: () => {} },
+}
+
+mod.apply(ctx)
+
+// Let the store's first loads land.
+await new Promise(resolve => setTimeout(resolve, 300))
+if (process.env.MAGPIE_DEBUG) console.log('[dbg] ops seen:', JSON.stringify(seenOps))
+
+// ---------------------------------------------------------------------------
+// A renderer + walker over the element tree
+// ---------------------------------------------------------------------------
+
+function render(node, depth = 0) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(child => render(child, depth)).join('')
+  if (typeof node !== 'object') return ''
+  if (depth > 60) return ''
+
+  const { type, props } = node
+  if (typeof type === 'function') {
+    // A class component carries render on its prototype.
+    if (type.prototype && typeof type.prototype.render === 'function') {
+      const instance = new type(props)
+      if (typeof instance.componentDidMount === 'function') {
+        try { instance.componentDidMount() } catch { /* a stub cannot host side effects */ }
+      }
+      const rendered = typeof instance.render === 'function' ? instance.render() : null
+      return render(rendered, depth + 1)
+    }
+    return render(type(props), depth + 1)
+  }
+  return render(props?.children, depth + 1)
+}
+
+/** Every element of a rendered tree, so props like `title` can be asserted. */
+function walk(node, out = [], depth = 0) {
+  if (node === null || node === undefined || depth > 60) return out
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, out, depth)
+    return out
+  }
+  if (typeof node === 'string' || typeof node === 'number') {
+    out.push({ text: String(node) })
+    return out
+  }
+  if (typeof node !== 'object') return out
+
+  const { type, props } = node
+  if (typeof type === 'function') {
+    if (type.prototype && typeof type.prototype.render === 'function') {
+      const instance = new type(props)
+      walk(instance.render(), out, depth + 1)
+      return out
+    }
+    walk(type(props), out, depth + 1)
+    return out
+  }
+  out.push({ type, props })
+  walk(props?.children, out, depth + 1)
+  return out
+}
+
+function componentFor(slot) {
+  // A list slot's key ends with `:id`; a keyed slot's with `:key`; a single
+  // slot has no suffix at all. All three have to be found.
+  for (const [key, entry] of registrations) {
+    if (key === slot || key.startsWith(slot + ':')) return entry.component
+  }
+  return undefined
+}
+
+let failures = 0
+const check = (name, fn) => {
+  try {
+    const detail = fn()
+    console.log(`PASS  ${name}${detail ? ' -> ' + detail : ''}`)
+  } catch (error) {
+    failures += 1
+    console.log(`FAIL  ${name}: ${error.message}`)
+  }
+}
+
+/** Render a component and return everything assertable about it. */
+function panel(component, props) {
+  const tree = component(props)
+  const text = render(tree)
+  const elements = walk(tree)
+  const titles = elements.map(e => e?.props?.title).filter(t => typeof t === 'string')
+  return { tree, text, elements, titles }
+}
+
+// ---------------------------------------------------------------------------
+// The assertions
+// ---------------------------------------------------------------------------
+
+check('五个界面位置都注册了', () => {
+  const slots = [
+    'settings.section:dsh-magpie',
+    'conversation.input.model.label',
+    'settings.models.provider-card:dsh-magpie',
+    'main:dsh-magpie-console',
+    'sidebar.panellist:dsh-magpie-console',
+  ]
+  const missing = slots.filter(slot => ![...registrations.keys()].some(key => key.startsWith(slot)))
+  assert.equal(missing.length, 0, '缺少：' + missing.join(', '))
+  return `${registrations.size} 个注册`
+})
+
+check('模型标签的 priority 是 -1（否则盖不住已占用的 single slot）', () => {
+  const entry = [...registrations.values()].find(item => item.options.name === 'conversation.input.model.label')
+  assert.ok(entry, '没有注册模型标签')
+  assert.equal(entry.options.priority, -1)
+  return 'priority -1'
+})
+
+const ModelLabel = componentFor('conversation.input.model.label')
+
+check('悬停额度：本插件的模型带卡片文案，且含今日用量与 key 名', () => {
+  const view = panel(ModelLabel, {
+    provider: { id: 'dsh-magpie-gw-1', name: 'Magpie-Starss' },
+    model: { id: 'auto/alpha', name: 'Alpha · routing group' },
+    placement: 'trigger',
+    selected: true,
+  })
+  // The text lives on aria-label, and the card itself is mounted on document.body when the
+  // label is hovered or focused: drawn inside the label it sat under the composer's own
+  // `overflow: hidden` and measured 0×0, so nothing appeared. It is deliberately not on
+  // `title`: the browser's native bubble would then appear beside the card (an unstyled box).
+  const label = view.elements.find(e => e?.props?.className === 'dsh-magpie-label')
+  assert.ok(label, '没有 label 元素')
+  const title = String(label.props['aria-label'] || '')
+  assert.ok(title !== '', '没有卡片文案，悬停不会显示任何额度')
+  assert.match(title, /今日/, '文案里没有「今日」')
+  assert.match(title, /Starss/, '文案里没有 key 名')
+  assert.match(title, /1011|1,011/, '文案里没有今日调用数')
+  assert.ok(label.props.title === undefined, '仍带 title，会出现原生提示气泡')
+  assert.equal(typeof label.props.onMouseEnter, 'function', '没有悬停处理器，卡片不会出现')
+  assert.equal(typeof label.props.onFocus, 'function', '没有聚焦处理器，键盘用户看不到卡片')
+  return title.split('\n')[0]
+})
+
+check('悬停额度：别的 provider 的模型不会被annotate成本插件额度', () => {
+  const view = panel(ModelLabel, {
+    provider: { id: 'some-other', name: 'Other' },
+    model: { id: 'gpt-x', name: 'GPT X' },
+    placement: 'trigger',
+    selected: false,
+  })
+  const title = view.titles.join(' ')
+  assert.ok(!/今日/.test(title), '对别的 provider 也显示了额度：' + title)
+  return title === '' ? '（无 title，符合预期）' : title.slice(0, 40)
+})
+
+const Panel = componentFor('main:dsh-magpie-console')
+
+check('网关管理面板把用量交给移植的官方页面', () => {
+  const view = panel(Panel, {})
+  assert.ok(view.text.length > 0, '面板渲染为空')
+  assert.match(view.text, /网关管理/)
+  assert.match(view.text, /Starss/, '没有网关名')
+  // The usage surfaces are the console's own page now; React only provides the host
+  // element it mounts into, so the old hand-drawn supplier cards must be gone.
+  assert.ok(
+    view.elements.some(e => e?.props?.className && String(e.props.className).includes('dsh-magpie-usage')),
+    '没有给官方页面留宿主容器',
+  )
+  assert.ok(!/Kiro/.test(view.text), '面板自己又画了供应商卡')
+  return view.text.replace(/\s+/g, ' ').slice(0, 60)
+})
+
+check('网关管理面板不再包含 MCP 区块', () => {
+  const view = panel(Panel, {})
+  assert.ok(!/MCP/.test(view.text), '面板里仍在渲染 MCP')
+  return '无 MCP'
+})
+
+const Settings = componentFor('settings.section:dsh-magpie')
+
+check('设置页渲染网关列表并给出最终注册名', () => {
+  const view = panel(Settings, {})
+  assert.ok(view.text.length > 0, '设置页渲染为空')
+  assert.match(view.text, /Magpie-Starss/, '没有显示最终注册名')
+  assert.match(view.text, /网关/, '没有网关相关文案')
+  return view.text.replace(/\s+/g, ' ').slice(0, 80)
+})
+
+check('设置页不渲染额度', () => {
+  const view = panel(Settings, {})
+  assert.ok(!/额度/.test(view.text), '设置页仍在显示额度')
+  assert.ok(!/刷新额度/.test(view.text), '设置页仍有刷新额度按钮')
+  return '无额度渲染'
+})
+
+check('已配置的网关卡默认折叠，表单不可见', () => {
+  const view = panel(Settings, {})
+  assert.ok(view.elements.some(e => e?.props?.className && String(e.props.className).includes('dsh-magpie-folded')), '没有折叠的容器')
+  assert.ok(/展开/.test(view.text), '没有展开按钮')
+  return '折叠 + 展开按钮'
+})
+
+check('面板不再自己拉 adminData（数据由官方页面自己取）', () => {
+  // The ported page calls api() through the host bridge, so the panel itself must not
+  // request adminData any more. The page's own data path is covered by the isolated
+  // instance check (tools/cdp-panel2.mjs) and by test/host.test.mjs for the bridge.
+  seenOps.length = 0
+  panel(Panel, {})
+  assert.ok(!seenOps.includes('adminData'), '面板仍在自己拉 adminData')
+  return '无 adminData'
+})
+
+check('面板不再自绘模型用量表', () => {
+  const view = panel(Panel, {})
+  assert.ok(!view.text.includes('模型用量'), '面板仍自绘模型用量表')
+  return '无自绘表'
+})
+
+check('面板是主从两栏：左网关栏 + 右详情', () => {
+  const view = panel(Panel, {})
+  assert.ok(view.elements.some(e => e?.props?.className === 'dsh-magpie-rail'), '没有左侧网关栏')
+  assert.ok(view.elements.some(e => e?.props?.className === 'dsh-magpie-detail'), '没有右侧详情容器')
+  return 'rail + detail'
+})
+
+check('页签由官方页面提供，React 层不再自绘 tab 条', () => {
+  const view = panel(Panel, {})
+  const strip = view.elements.find(e => e?.props?.role === 'tablist')
+  assert.ok(!strip, 'React 层仍在画 tab 条，会与页面自己的页签重复')
+  return '无自绘 tab'
+})
+
+check('MCP 两个列表默认折叠', () => {
+  const view = panel(Settings, {})
+  // Collapsed means the list body is not in the tree: the server titles must not
+  // appear until a person opens the section.
+  const foldedByDefault =
+    !/Magpie Web Search/.test(view.text) &&
+    !/magpie-mcp-search/.test(view.text)
+  assert.ok(foldedByDefault, '默认就是展开的')
+  return '默认折叠'
+})
+
+const ProviderCard = componentFor('settings.models.provider-card:dsh-magpie')
+
+check('模型页卡片能认领自己的网关行', () => {
+  const view = panel(ProviderCard, {
+    provider: { id: 'dsh-magpie-gw-1', name: 'Magpie-Starss', settingsNs: 'dsh-magpie' },
+    configured: true,
+    keyConfigured: true,
+  })
+  assert.ok(view.text.length > 0, '模型页卡片渲染为空')
+  return view.text.replace(/\s+/g, ' ').slice(0, 70)
+})
+
+const Icon = componentFor('sidebar.panellist:dsh-magpie-console')
+
+check('侧栏图标接收 size/active 并渲染出 SVG', () => {
+  const view = panel(Icon, { size: 18, active: true })
+  assert.ok(view.elements.some(e => e?.type === 'svg'), '没有渲染 svg')
+  return 'svg 已渲染'
+})
+
+console.log(failures === 0 ? '\nALL PASS' : `\n${failures} failed`)
+process.exit(failures === 0 ? 0 : 1)

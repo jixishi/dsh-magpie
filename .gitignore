@@ -1,0 +1,19 @@
+# scratch screenshots produced while verifying the port
+preview-*.png
+final-*.png
+page-*.png
+check-*.png
+zh-check.png
+uploads*.tgz
+
+# build output and packing
+dsh-magpie-*.tgz
+*.tgz
+
+# dependencies are the profile's, not this checkout's; `npm install` here is only
+# to run the tests, and the lockfile is not what a profile install resolves.
+node_modules/
+package-lock.json
+
+# disposable DSH_HOME used for end-to-end verification (holds a real gateway key)
+.e2e/

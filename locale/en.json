@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Magpie Gateway",
+    "description": "Bring a Magpie gateway into DeepSeek Harness: auto-register its models (auto/ stripped for the route, full id on the wire, routing group in the label), show key quota on the model selector's hover, hide and order models, register the gateway's MCP servers, and open the gateway console from the sidebar."
+  }
+}

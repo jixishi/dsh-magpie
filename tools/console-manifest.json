@@ -1,0 +1,61 @@
+{
+  "source": "captured over CDP from https://magpie.starss.cc/ (Network domain, request order)",
+  "scripts": [
+    "boot.js",
+    "theme.js",
+    "omarchy.js",
+    "compat.js",
+    "layout.js",
+    "fonts.js",
+    "i18n.js",
+    "kernel.js",
+    "plugins/gateway/keys.js",
+    "plugins/gateway/client.js",
+    "plugins/sessions/i18n.js",
+    "plugins/sessions/client.js",
+    "plugins/library/i18n.js",
+    "plugins/library/client.js",
+    "plugins/routing/i18n.js",
+    "plugins/routing/client.js",
+    "plugins/usage/i18n.js",
+    "plugins/usage/client.js",
+    "plugins/redact/i18n.js",
+    "plugins/redact/client.js",
+    "plugins/otel/i18n.js",
+    "purposes.js",
+    "app.js",
+    "plugins.js",
+    "pluginpages.js",
+    "context.js",
+    "plugins/usage/page.js",
+    "plugins/redact/page.js",
+    "plugins/redact/demo.js",
+    "plugins/otel/page.js",
+    "plugins/gateway/settings.js",
+    "plugins/search/settings.js",
+    "plugins/routing/settings.js",
+    "plugins/sessions/settings.js",
+    "plugins/redact/settings.js",
+    "start.js"
+  ],
+  "stylesheets": [
+    "app.css",
+    "plugins/routing/routing.css",
+    "plugins/library/library.css",
+    "plugins.css",
+    "plugins/sessions/sessions.css",
+    "plugins/redact/redact.css",
+    "context.css",
+    "omarchy.css"
+  ],
+  "api": {
+    "usagePage": [
+      "usage?period=",
+      "usage/requests?",
+      "usage/quotas?asked=1&all=1",
+      "usage/heatmap?",
+      "usage/traffic?"
+    ],
+    "note": "the page calls these through its own api(); the panel must route them to the host bridge"
+  }
+}

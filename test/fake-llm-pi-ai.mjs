@@ -1,0 +1,95 @@
+/**
+ * In-memory stand-ins for the two host seams the plugin writes through:
+ * the settings document (`llm-pi-ai`) and the credentials store.
+ *
+ * They are deliberately small and faithful to the semantics that matter:
+ *
+ *   * `settings.replace` resets the live fields and then writes, so omitting a
+ *     route deletes it; `settings.update` merges objects, so it cannot delete.
+ *     A test that swapped one for the other would pass while the real plugin
+ *     leaked stale routes.
+ *   * `credentials.resolve` reads what `set` wrote, and nothing else.
+ *
+ * Nothing here reaches into plugin internals: the values asserted are what a
+ * reader of the settings document — the real Models page — would see.
+ */
+
+/** The live field the generic provider's section owns. */
+function liveFields(section) {
+  return section && typeof section === 'object' && !Array.isArray(section)
+    ? { providers: section.providers ?? {} }
+    : { providers: {} }
+}
+
+/**
+ * A settings service holding one `llm-pi-ai` section.
+ * @param {object} seed initial section value ({ providers: {...} })
+ */
+export function createPiAiSettings(seed = { providers: {} }) {
+  let value = structuredClone(seed)
+  let revision = 0
+  const listeners = new Set()
+
+  const describe = () => [{
+    ns: 'llm-pi-ai',
+    autoGenerate: false,
+    schema: {},
+    value: structuredClone(value),
+    revision,
+    applies: 'live',
+  }]
+
+  const commit = next => {
+    value = next
+    revision += 1
+    for (const listener of [...listeners]) {
+      try { listener(next) } catch { /* contained, like the real seam */ }
+    }
+  }
+
+  return {
+    describe,
+    /** Reset live fields, then write the given ones — omission deletes. */
+    async replace(ns, section, expected) {
+      if (ns !== 'llm-pi-ai') throw new Error('unknown settings ns ' + ns)
+      if (expected !== undefined && expected !== revision) {
+        const error = new Error('settings conflict')
+        error.code = 'SETTINGS_CONFLICT'
+        throw error
+      }
+      commit({ providers: structuredClone(section?.providers ?? {}) })
+    },
+    /** Merge objects — cannot remove a key. Present so a misuse is visible. */
+    async update(ns, patch) {
+      if (ns !== 'llm-pi-ai') throw new Error('unknown settings ns ' + ns)
+      const base = liveFields(value)
+      const merged = { ...base, ...structuredClone(patch) }
+      merged.providers = { ...base.providers, ...(patch.providers ?? {}) }
+      commit(merged)
+    },
+    /** The current document — what the Models page reads. */
+    get value() { return structuredClone(value) },
+    get revision() { return revision },
+    onDidChange(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+  }
+}
+
+/** A credentials store: set/resolve/unset over one Map. */
+export function createCredentialStore() {
+  const store = new Map()
+  return {
+    async set(ref, value) {
+      if (typeof value !== 'string' || value.length === 0) throw new Error('empty credential')
+      store.set(ref, value)
+    },
+    async unset(ref) { store.delete(ref) },
+    async resolve(ref) {
+      return store.has(ref) ? { value: store.get(ref), source: 'store' } : undefined
+    },
+    async describe(ref) {
+      return { configured: store.has(ref), writable: true }
+    },
+    /** Test-only: the raw stored value, to prove the key really landed. */
+    peek(ref) { return store.get(ref) },
+  }
+}

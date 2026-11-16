@@ -1,0 +1,22 @@
+# Bundle layer for dsh-magpie.
+#
+# One row mounts the host half (this package). The browser half is served by the
+# client module system because package.json declares `dsh.client` and exports
+# `./client`.
+#
+# Everything the plugin needs day to day — the gateway URL, the key, the
+# admin-console URL, which models to show and in what order — lives in the
+# plugin's own settings document under $DSH_HOME/storages/magpie and is edited
+# on the Settings page. The config below is only the first-run default, kept for
+# headless compositions that have no Settings page.
+- insert:
+    - id: dsh-magpie
+      name: 'dsh-magpie'
+      config:
+        providerId: dsh-magpie
+        displayName: Magpie
+        baseUrl: http://127.0.0.1:3425
+        apiKey: ''
+        adminUrl: ''
+        refreshSeconds: 300
+        quotaSeconds: 120
