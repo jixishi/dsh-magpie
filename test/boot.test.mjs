@@ -236,5 +236,56 @@ await check('冷启动用缓存目录立即写出路由（网关此时不可达�
   return '缓存目录 -> 1 条路由'
 })
 
+// ---- 7. a model the gateway will not enumerate takes the cached levels ----
+//
+// Some gateways answer `reasoning: true` with an empty level list, and there is
+// then nothing to declare from their own answer. models.dev fills that gap, and
+// what it says is cached so the next cold start is right before the site is
+// reachable (it is a third-party site, and a route must not wait on it). This
+// pins the cache path: the gateway here is unreachable and models.dev cannot
+// answer in time, so only the cache can produce the levels.
+await check('网关未列档位的模型，档位来自 models.dev 的持久缓存', async () => {
+  const home = await makeHome('modelsdev')
+  const entries = [
+    { id: 'auto/quiet-thinker', name: 'Quiet Thinker', baseName: 'Quiet Thinker', group: 'routing group',
+      owner: '', image: false, toolCall: true, reasoning: true, efforts: [], contextWindow: 65536, maxTokens: 4096 },
+  ]
+  await writeFile(join(home, 'storages', 'magpie', 'settings.json'), JSON.stringify({
+    gateways: [{ id: 'gw-1', name: 'Starss', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', adminUrl: '', enabled: true }],
+    gatewayState: {},
+    catalogCache: { 'gw-1': { entries, loadedAt: Date.now() - 60000 } },
+    // keyed the way models.dev keys it: bare, without the routing lane
+    modelsDevCache: { at: Date.now() - 1000, levels: { 'quiet-thinker': ['low', 'medium', 'high'] } },
+  }), 'utf8')
+
+  const result = await boot(home)
+  assert.equal(result.escaped.length, 0, `未捕获拒绝：${String(result.escaped[0])}`)
+  const model = (result.settings.value.providers?.['dsh-magpie-gw-1']?.models || []).find(m => m.id === 'auto/quiet-thinker')
+  assert.ok(model, '模型没进路由')
+  assert.deepEqual(model.reasoningEfforts, { low: 'low', medium: 'medium', high: 'high' }, '缓存档位没写进路由')
+  return '缓存档位 -> low/medium/high'
+})
+
+// ---- 8. nothing to name means no control, never an invented level ----
+await check('两种来源都没有档位时声明为非推理模型，不臆造档位', async () => {
+  const home = await makeHome('no-efforts')
+  const entries = [
+    { id: 'auto/silent-thinker', name: 'Silent Thinker', baseName: 'Silent Thinker', group: 'routing group',
+      owner: '', image: false, toolCall: true, reasoning: true, efforts: [], contextWindow: 65536, maxTokens: 4096 },
+  ]
+  await writeFile(join(home, 'storages', 'magpie', 'settings.json'), JSON.stringify({
+    gateways: [{ id: 'gw-1', name: 'Starss', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', adminUrl: '', enabled: true }],
+    gatewayState: {},
+    catalogCache: { 'gw-1': { entries, loadedAt: Date.now() - 60000 } },
+    modelsDevCache: { at: Date.now() - 1000, levels: {} },
+  }), 'utf8')
+
+  const result = await boot(home)
+  const model = (result.settings.value.providers?.['dsh-magpie-gw-1']?.models || []).find(m => m.id === 'auto/silent-thinker')
+  assert.ok(model, '模型没进路由')
+  assert.equal(model.reasoningEfforts, false, '没有档位时应声明 false，而不是编一个档位')
+  return '无档位 -> false'
+})
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} failed`)
 process.exit(failures === 0 ? 0 : 1)
