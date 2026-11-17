@@ -19,6 +19,7 @@ package-lock.json
 .e2e/
 .eff/
 .q/
+.pk/
 .pkg/
 .pkg2/
 .rl/

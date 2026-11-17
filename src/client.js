@@ -3066,10 +3066,8 @@
         if (dayUsage !== null) {
           const box = document.createElement('div')
           box.className = 'dsh-magpie-tip-usage'
-          const title = document.createElement('div')
-          title.className = 'dsh-magpie-tip-usage-title'
-          title.textContent = 'magpie'
-          box.append(title)
+          // No heading: the two lines say what they are, and a title only took
+          // space above them.
           const line1 = document.createElement('div')
           line1.className = 'dsh-magpie-tip-usage-line'
           line1.append('今天：')
