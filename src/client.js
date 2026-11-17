@@ -2672,6 +2672,72 @@
        * spreads over whichever upstream answers — the whole gateway is the
        * honest scope, and `scoped` says which of the two happened.
        */
+      /**
+       * What one allowance measures: tokens, credits, money, requests, or a bare
+       * time-window share.
+       *
+       * The gateway names windows freely ("积分合计", "Total credits", "5 hours"),
+       * and its `unit` is missing on windows that do carry one (commandcode's
+       * Credits has none), so the name is read first and the unit only second.
+       */
+      const DIMENSIONS = ['额度(token)', '积分', '金额', '请求次数', '时间窗份额']
+      function dimensionOf(rawWindow) {
+        const name = asText(asObject(rawWindow).name)
+        const unit = asText(asObject(rawWindow).unit).toLowerCase()
+        const low = name.toLowerCase()
+        if (low.indexOf('token') >= 0) return '额度(token)'
+        if (/credit|积分|pool/.test(low) || unit === 'credits') return '积分'
+        if (/usd|dollar|美元|[$]/.test(low) || unit === 'usd') return '金额'
+        if (/request|chat|completion/.test(low) || unit === 'requests') return '请求次数'
+        return '时间窗份额'
+      }
+
+      /**
+       * The gateway's allowances, one row per dimension.
+       *
+       * The figure is the weighted mean of the windows' remaining percentages,
+       * each weighted by its own limit (1 when it has none): an allowance with
+       * 4000 credits left counts for more than one with 50, and an exhausted
+       * window cannot drag a whole dimension to zero on its own. It is never
+       * hidden, though — the row carries how many of its windows are used up, so
+       * a spent account stays visible without pretending to be the dimension.
+       */
+      function dimensionRows(windows) {
+        const buckets = new Map()
+        for (const entry of windows) {
+          const info = windowInfo(entry.rawWindow)
+          const remainingPct = asNum(info.remainingPct)
+          if (remainingPct === null) continue
+          const key = dimensionOf(entry.rawWindow)
+          let bucket = buckets.get(key)
+          if (bucket === undefined) {
+            bucket = { weight: 0, weighted: 0, count: 0, used: 0, providers: new Set() }
+            buckets.set(key, bucket)
+          }
+          const limit = asNum(info.limit)
+          const weight = limit !== null && limit > 0 ? limit : 1
+          bucket.weight += weight
+          bucket.weighted += remainingPct * weight
+          bucket.count += 1
+          if (remainingPct <= 0) bucket.used += 1
+          bucket.providers.add(asText(entry.owner))
+        }
+        const rows = []
+        for (const key of DIMENSIONS) {
+          const bucket = buckets.get(key)
+          if (bucket === undefined || bucket.weight <= 0) continue
+          const left = Math.max(0, Math.min(100, bucket.weighted / bucket.weight))
+          const shown = Math.round(left * 10) / 10
+          rows.push({
+            name: key,
+            left: left,
+            percent: 100 - left,
+            state: '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · ' + bucket.used + ' 项用尽' : ''),
+            title: key + ' · ' + bucket.count + ' 项 / ' + bucket.providers.size + ' 家上游 · 加权剩余 ' + shown + '%',
+          })
+        }
+        return rows
+      }
       const tipWindows = (source, want) => {
         const rows = []
         const windows = []
@@ -2691,7 +2757,14 @@
         const mine = asText(want) === '' ? [] : windows.filter(entry => entry.owner === asText(want))
         const scoped = mine.length > 0
         const scopeName = scoped ? (mine[0].ownerName || asText(want)) : ''
-        for (const entry of scoped ? mine : windows) {
+        // A model whose own upstream holds no allowance card — a routing group
+        // spreads over whichever upstream answers — has no single provider to
+        // name. Listing the gateway's four tightest windows then reads as "your
+        // model is used up" while every one of them belongs to another provider.
+        // What is honest is the whole gateway summarised by what each allowance
+        // actually measures: one row per dimension.
+        if (!scoped) return { rows: dimensionRows(windows), scoped: false, label: '', summary: true }
+        for (const entry of mine) {
           const rawWindow = entry.rawWindow
           const info = windowInfo(rawWindow)
           const usedPct = asNum(info.usedPct)
@@ -2796,6 +2869,9 @@
           fill.style.width = window.percent.toFixed(1) + '%'
           track.append(fill)
           row.append(line, track)
+          // The dimension rows carry their detail (window count, upstream count,
+          // exact weighted mean) on the native title, where it costs no space.
+          if (asText(window.title) !== '') row.title = asText(window.title)
           card.append(row)
         }
         document.body.append(card)
