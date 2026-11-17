@@ -394,6 +394,59 @@
       return payload.value
     }
     //#endregion
+    //#region routing groups
+    /*
+     * The gateway's route groups, fetched once and kept for a while.
+     *
+     * A model whose id names a group is served by several upstreams; the caption
+     * needs to know which ones to agree with the gateway's own console. The read
+     * is admin-only, so a profile without an admin key gets nothing and the caption
+     * falls back to the whole gateway.
+     */
+    const groupsCache = { at: 0, loading: null, value: null }
+    const GROUPS_TTL = 5 * 60 * 1000
+    function loadRouteGroups() {
+      const now = Date.now()
+      if (groupsCache.value !== null && now - groupsCache.at < GROUPS_TTL) return Promise.resolve(groupsCache.value)
+      if (groupsCache.loading !== null) return groupsCache.loading
+      groupsCache.loading = call('routeGroups', {})
+        .then(value => {
+          groupsCache.value = Array.isArray(asObject(value).groups) ? asArray(asObject(value).groups) : []
+          groupsCache.at = Date.now()
+          return groupsCache.value
+        })
+        .catch(() => {
+          groupsCache.value = []
+          groupsCache.at = Date.now()
+          return []
+        })
+        .then(list => { groupsCache.loading = null; return list })
+      return groupsCache.loading
+    }
+    /**
+     * The group that serves one model, found by the upstream that answered for it.
+     *
+     * Matching on `provider/model` rather than on an id convention: the group id is
+     * a slug (`auto-minimax-m3-1-flash`) and the model id is not always its inverse
+     * (`group/free` lives in group `free`, `@` and `:` survive in neither), but the
+     * member list carries the exact pair.
+     */
+    function groupForModel(groups, provider, modelId) {
+      const id = asText(modelId)
+      const tail = id.slice(id.lastIndexOf('/') + 1)
+      const owner = asText(provider)
+      for (const raw of groups) {
+        const group = asObject(raw)
+        for (const rawMember of asArray(group.members)) {
+          const member = asObject(rawMember)
+          if (asText(member.model) !== tail) continue
+          if (owner !== '' && asText(member.provider) !== owner) continue
+          return group
+        }
+      }
+      return null
+    }
+    //#endregion
     //#region shared store
     /**     * The one place both React trees read the host half's data from.     *     * `status` is the expensive read (catalogue + quota) and is loaded when a     * page mounts or after an edit; `quota` alone is the cheap read the slow     * clock repeats. The snapshot object is replaced on every change rather than     * mutated, because `useSyncExternalStore` compares it by identity.     */
     const store = (() => {
@@ -1647,6 +1700,13 @@
         const next = statusFrom(value)
         if (Object.keys(next).length > 0) store.setStatus(next)
       }
+      // How a routing-group model's allowance is shown on the caption: one summary
+      // for the group ('whole', the default) or one line per member upstream
+      // ('provider'). Stored in the plugin's own settings document.
+      const groupQuotaView = asText(status.groupQuotaView) === 'provider' ? 'provider' : 'whole'
+      const saveGroupQuotaView = value => run('groupQuotaView', async () => {
+        applyStatus(await call('setGroupQuotaView', { value }))
+      })
       // ---- gateways: the list this page edits, and the drafts being typed ----
       const gateways = gatewayRows(status)
       /** The gateway the model and MCP cards below are scoped to. */
@@ -2299,6 +2359,26 @@
                 offHint === '' ? null : h('span', { className: 'dsh-magpie-hint' }, offHint),
               )
               : null,
+            // Applies to every gateway's routing groups, so it sits above the tabs
+            // rather than inside one gateway's form.
+            h(
+              'div',
+              { className: 'dsh-magpie-actions', key: 'group-quota-view' },
+              h('span', { className: 'dsh-magpie-field-label' }, '路由组额度显示'),
+              h(
+                'select',
+                {
+                  className: 'dsh-magpie-select',
+                  value: groupQuotaView,
+                  disabled: blocked,
+                  'aria-label': '路由组模型的额度显示方式',
+                  onChange: event => { void saveGroupQuotaView(event.target.value) },
+                },
+                h('option', { value: 'whole', key: 'whole' }, '整体汇总'),
+                h('option', { value: 'provider', key: 'provider' }, '按供应商分别显示'),
+              ),
+              h('span', { className: 'dsh-magpie-hint' }, '路由组会跨多个供应商，选「整体汇总」只给一行合计，选「按供应商」逐个列出。'),
+            ),
             h(
               'div',
               { className: 'dsh-magpie-tabs' },
@@ -2591,6 +2671,9 @@
       react.useEffect(() => {
         if (store.getSnapshot().status === null) void store.loadStatus()
         void store.loadQuota()
+        // Route-group membership decides whether the card summarises a group or one
+        // upstream; primed here so the first hover already has it.
+        void loadRouteGroups()
       }, [])
       const provider = asObject(props.provider)
       const model = asObject(props.model)
@@ -2738,7 +2821,53 @@
         }
         return rows
       }
-      const tipWindows = (source, want) => {
+      /**
+       * One row per upstream in a routing group: that upstream's own allowance,
+       * pooled across its accounts.
+       *
+       * This is the shape the gateway console lists (`Trae CN（2 个账号）…`): a
+       * group spreads over several upstreams, so a single figure would have to
+       * pick one of them. The figure is the weighted mean of that upstream's
+       * windows, weighted by each window's limit, exactly as the group summary
+       * averages within a dimension — only here the split is by upstream.
+       */
+      function providerRows(windows, memberAccounts) {
+        const buckets = new Map()
+        for (const entry of windows) {
+          const info = windowInfo(entry.rawWindow)
+          const remainingPct = asNum(info.remainingPct)
+          if (remainingPct === null) continue
+          let bucket = buckets.get(entry.owner)
+          if (bucket === undefined) {
+            bucket = { weight: 0, weighted: 0, used: 0, count: 0, name: entry.ownerName || entry.owner }
+            buckets.set(entry.owner, bucket)
+          }
+          const limit = asNum(info.limit)
+          const weight = limit !== null && limit > 0 ? limit : 1
+          bucket.weight += weight
+          bucket.weighted += remainingPct * weight
+          bucket.count += 1
+          if (remainingPct <= 0) bucket.used += 1
+        }
+        const rows = []
+        for (const [provider, bucket] of buckets) {
+          if (bucket.weight <= 0) continue
+          const left = Math.max(0, Math.min(100, bucket.weighted / bucket.weight))
+          const shown = Math.round(left * 10) / 10
+          const accounts = memberAccounts.get(provider)
+          const who = accounts !== null && accounts !== undefined && accounts > 0 ? accounts + ' 个账号' : ''
+          rows.push({
+            name: bucket.name,
+            left: left,
+            percent: 100 - left,
+            state: '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · 用尽' : '') + (who !== '' ? ' · ' + who : ''),
+            title: bucket.name + ' · ' + bucket.count + ' 项' + (who !== '' ? ' / ' + who : '') + ' · 加权剩余 ' + shown + '%',
+          })
+        }
+        return rows.sort((a, b) => a.left - b.left)
+      }
+
+      const tipWindows = (source, want, options) => {
         const rows = []
         const windows = []
         const source0 = asObject(source)
@@ -2754,6 +2883,24 @@
         }
         for (const rawLimit of asArray(source0.limits)) windows.push({ rawWindow: rawLimit, owner: '', ownerName: '' })
         if (source0.limit !== null && typeof source0.limit === 'object') windows.push({ rawWindow: source0.limit, owner: '', ownerName: '' })
+        // A routing-group model: show the group, either as one summary or one line
+        // per member upstream, per the reader's setting.
+        const group = asObject(asObject(options).group)
+        const groupView = asText(asObject(options).view) === 'provider' ? 'provider' : 'whole'
+        const memberProviders = new Set(asArray(group.members).map(rawMember => asText(asObject(rawMember).provider)).filter(id => id !== ''))
+        const inGroup = memberProviders.size >= 2 ? windows.filter(entry => memberProviders.has(entry.owner)) : []
+        if (inGroup.length > 0) {
+          if (groupView === 'provider') {
+            const memberAccounts = new Map()
+            for (const rawMember of asArray(group.members)) {
+              const member = asObject(rawMember)
+              const id = asText(member.provider)
+              if (id !== '' && !memberAccounts.has(id)) memberAccounts.set(id, asNum(member.accounts))
+            }
+            return { rows: providerRows(inGroup, memberAccounts), scoped: true, label: asText(group.name), summary: false }
+          }
+          return { rows: dimensionRows(inGroup), scoped: false, label: '', summary: true }
+        }
         const mine = asText(want) === '' ? [] : windows.filter(entry => entry.owner === asText(want))
         const scoped = mine.length > 0
         const scopeName = scoped ? (mine[0].ownerName || asText(want)) : ''
@@ -2823,7 +2970,10 @@
         // Which windows this card may show is settled before anything is drawn: the
         // model's own upstream when the gateway holds a card for it, the whole
         // gateway otherwise (see tipWindows).
-        const scope = tipWindows(quota, upstream)
+        if (groupsCache.value === null) void loadRouteGroups()
+        const groupDoc = groupForModel(groupsCache.value || [], upstream, modelId)
+        const groupView = asText(status.groupQuotaView) === 'provider' ? 'provider' : 'whole'
+        const scope = tipWindows(quota, upstream, { group: groupDoc, view: groupView })
         const scopedName = scope.label
         const card = document.createElement('div')
         card.className = 'dsh-magpie-tip is-portal'

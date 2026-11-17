@@ -18,3 +18,14 @@ package-lock.json
 # disposable DSH_HOME used for end-to-end verification (holds a real gateway key)
 .e2e/
 .eff/
+.q/
+.pkg/
+.pkg2/
+.rl/
+
+# one-off CDP probes written while diagnosing (never part of the plugin)
+probe-*.mjs
+probe-*.ps1
+
+# agent memory state, not part of the plugin
+.mnemon/

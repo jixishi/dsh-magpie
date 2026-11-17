@@ -481,11 +481,19 @@ check('设置页渲染网关列表并给出最终注册名', () => {
   return view.text.replace(/\s+/g, ' ').slice(0, 80)
 })
 
-check('设置页不渲染额度', () => {
+check('设置页不渲染额度卡片', () => {
+  // The settings page is where a gateway is configured; the allowance cards and
+  // bars belong to the 网关管理 panel. The word 额度 itself is fine — there is a
+  // setting that chooses how a routing group's allowance is shown — so this pins
+  // the markup, not the vocabulary.
   const view = panel(Settings, {})
-  assert.ok(!/额度/.test(view.text), '设置页仍在显示额度')
   assert.ok(!/刷新额度/.test(view.text), '设置页仍有刷新额度按钮')
-  return '无额度渲染'
+  const hasCards = view.elements.some(entry => {
+    const cls = entry && entry.props ? String(entry.props.className || '') : ''
+    return /quota-(bar|track|window)|subscription-card/.test(cls)
+  })
+  assert.ok(!hasCards, '设置页仍在渲染额度卡片')
+  return '无额度卡片'
 })
 
 check('已配置的网关卡默认折叠，表单不可见', () => {
