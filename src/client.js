@@ -956,6 +956,15 @@
       '.dsh-magpie-tip-track i { display: block; height: 100%; border-radius: 999px; background: var(--dsw-alias-state-success-primary, #3fb950); }',
       '.dsh-magpie-tip-track i.is-warn { background: var(--dsw-alias-state-warning-primary, #d29922); }',
       '.dsh-magpie-tip-track i.is-low { background: var(--dsw-alias-state-error-primary, #f85149); }',
+      // The day's usage under the allowance rows: a quieter block, one figure
+      // emphasized (the token total) and the cost in the brand colour, so it
+      // reads as a footnote to the rows above rather than a second card.
+      '.dsh-magpie-tip-usage { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.10)); }',
+      '.dsh-magpie-tip-usage-title { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, rgba(255,255,255,.62)); margin-bottom: 2px; }',
+      '.dsh-magpie-tip-usage-line { font-size: 11px; color: var(--dsw-alias-label-secondary, rgba(255,255,255,.62)); line-height: 1.6; }',
+      '.dsh-magpie-tip-usage-line b { color: var(--dsw-alias-label-primary, #fff); font-weight: 600; }',
+      '.dsh-magpie-tip-usage-cost { color: var(--dsw-alias-state-success-primary, #3fb950); font-weight: 600; }',
+      '.dsh-magpie-tip-usage-dim { color: var(--dsw-alias-label-tertiary, rgba(255,255,255,.45)); }',
       '.dsh-magpie-panel-icon { display: inline-flex; align-items: center; justify-content: center; color: inherit; }',
       '.dsh-magpie-label-dot {',
       '  width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;',
@@ -2963,6 +2972,34 @@
         }
         return false
       }
+      /** The day's usage, for the footnote under the allowance rows. */
+      function tipUsage(source) {
+        const usage = asObject(asObject(source).usage)
+        let bucket = asObject(usage.today)
+        if (Object.keys(bucket).length === 0) bucket = asObject(usage['24h'])
+        if (Object.keys(bucket).length === 0) {
+          const keys = Object.keys(usage)
+          if (keys.length > 0) bucket = asObject(usage[keys[0]])
+        }
+        const pick = (...names) => {
+          for (const name of names) {
+            const value = asNum(bucket[name])
+            if (value !== null) return value
+          }
+          return null
+        }
+        const input = pick('input', 'inputTokens', 'prompt')
+        const output = pick('output', 'outputTokens', 'completion')
+        const cacheRead = pick('cacheRead', 'cache_read')
+        const cacheWrite = pick('cacheWrite', 'cache_write')
+        const cost = pick('cost', 'totalCost')
+        const calls = pick('calls', 'requests')
+        const cache = (cacheRead === null ? 0 : cacheRead) + (cacheWrite === null ? 0 : cacheWrite)
+        const total = (input === null ? 0 : input) + (output === null ? 0 : output) + cache
+        if (total <= 0 && cost === null && calls === null) return null
+        return { total: total, input: input, output: output, cache: cache, cost: cost, calls: calls }
+      }
+
       const placeTip = event => {
         for (const stale of document.querySelectorAll(tipSelector)) stale.remove()
         if (title === '' || pickerOpen(event.currentTarget)) return
@@ -3023,6 +3060,49 @@
           // exact weighted mean) on the native title, where it costs no space.
           if (asText(window.title) !== '') row.title = asText(window.title)
           card.append(row)
+        }
+        // The day's usage, as a quiet footnote under the rows.
+        const dayUsage = tipUsage(quota)
+        if (dayUsage !== null) {
+          const box = document.createElement('div')
+          box.className = 'dsh-magpie-tip-usage'
+          const title = document.createElement('div')
+          title.className = 'dsh-magpie-tip-usage-title'
+          title.textContent = 'magpie'
+          box.append(title)
+          const line1 = document.createElement('div')
+          line1.className = 'dsh-magpie-tip-usage-line'
+          line1.append('今天：')
+          const total = document.createElement('b')
+          total.textContent = fmtCount(dayUsage.total)
+          line1.append(total, ' token ')
+          const parts = []
+          if (dayUsage.input !== null) parts.push('输入 ' + fmtCount(dayUsage.input))
+          if (dayUsage.output !== null) parts.push('输出 ' + fmtCount(dayUsage.output))
+          if (dayUsage.cache > 0) parts.push('缓存 ' + fmtCount(dayUsage.cache))
+          if (parts.length > 0) {
+            const dim = document.createElement('span')
+            dim.className = 'dsh-magpie-tip-usage-dim'
+            dim.textContent = '（' + parts.join(' · ') + '）'
+            line1.append(dim)
+          }
+          box.append(line1)
+          const line2 = document.createElement('div')
+          line2.className = 'dsh-magpie-tip-usage-line'
+          if (dayUsage.cost !== null) {
+            const cost = document.createElement('span')
+            cost.className = 'dsh-magpie-tip-usage-cost'
+            cost.textContent = '≈$' + (dayUsage.cost >= 1 ? dayUsage.cost.toFixed(2) : dayUsage.cost.toFixed(3))
+            line2.append(cost)
+          }
+          if (dayUsage.calls !== null) {
+            const calls = document.createElement('span')
+            calls.className = 'dsh-magpie-tip-usage-dim'
+            calls.textContent = (dayUsage.cost !== null ? ' · ' : '') + fmtCount(dayUsage.calls) + ' 个请求'
+            line2.append(calls)
+          }
+          if (line2.childNodes.length > 0) box.append(line2)
+          card.append(box)
         }
         document.body.append(card)
         // Measured only once it is in the document: offsetHeight is 0 on a detached
