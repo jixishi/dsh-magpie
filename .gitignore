@@ -17,3 +17,4 @@ package-lock.json
 
 # disposable DSH_HOME used for end-to-end verification (holds a real gateway key)
 .e2e/
+.eff/
