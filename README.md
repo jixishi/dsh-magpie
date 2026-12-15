@@ -2,8 +2,6 @@
 
 把 [Magpie](https://github.com/yetone/magpie) 网关接进 DSH（DeepSeek Harness）：网关上的模型自动出现在模型选择器里，密钥花了多少、还剩多少一眼能看到，网关自己提供的 MCP 服务一键注册。
 
-> 与正在使用的 `dsh-magpie-connect` **并存**，不会禁用或替换它。
-
 ## 它做什么
 
 ### 1. 网关模型自动注册，多个网关互不干扰
