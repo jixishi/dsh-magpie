@@ -25,7 +25,8 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -67,6 +68,7 @@
   "license": "MIT",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "pretest": "npm run build",
     "test": "node test/host.test.mjs && node test/boot.test.mjs && node test/client-render.mjs"
   }
 }

@@ -3,8 +3,8 @@
 浏览器半（`lib/client.js`）只通过同源 HTTP 路由与宿主半通信，不直接读文件、不直接访问网关。
 
 - 端点：`POST /dsh-magpie/api`
-- 请求头：`content-type: application/json` 且 `x-dsh-plugin: dsh-magpie`
-- 请求体：`{ op, ...args }`
+- 请求头：`content-type: application/json` 且 `x-dsh-plugin: dsh-magpie`；若带 `Origin`，其 host 必须与 `Host` 一致；若带 `Sec-Fetch-Site`，只允许 `same-origin` / `none`
+- 请求体：`{ op, lang?, ...args }`（`lang` 取 `zh` / `en`，缺省 `zh`；为 `en` 时宿主在 HTTP 边界把自带中文错误与配额文案转为英文，见 3.5h）
 - 响应体：`{ ok: true, value } | { ok: false, error }`
 
 本文件是两半之间的**规范**：两边对不上时，说明其中一边错了。
@@ -19,7 +19,9 @@
 | `name` | string | 用户可见名称；同时是 DSH provider 名的后缀 |
 | `baseUrl` | string | 网关 API 根地址，带不带 `/v1` 都可以 |
 | `apiKey` | string | 网关密钥；**任何 op 都不回传明文** |
-| `adminUrl` | string | 网关自己的管理界面地址（可为空） |
+| `adminKey` | string | 管理端 `?k=` 密钥；只写不读，**任何 op 都不回传明文** |
+| `adminBaseUrl` | string | 管理端根地址（可选；缺省取 `baseUrl` 的 origin） |
+| `adminUrl` | string | 旧版管理界面地址（仅保留兼容与旧配置迁移；`status` 不再返回它） |
 | `enabled` | boolean | 是否注册进 DSH |
 
 每个网关在 DSH 里成为 **`llm-pi-ai` 的一条 route**（即一个 provider）：
@@ -48,24 +50,34 @@ displayName           = "Magpie-" + name
 |---|---|---|
 | `status` | — | 完整聚合快照（见下） |
 | `gateways` | — | `{ gateways: GatewayRow[] }` |
-| `saveGateway` | `{ id?, name?, baseUrl?, apiKey?, adminUrl?, enabled? }` | 完整快照 |
+| `setGroupQuotaView` | `{ value: "whole"\|"provider" }` | 完整快照 |
+| `saveGateway` | `{ id?, name?, baseUrl?, apiKey?, adminKey?, adminBaseUrl?, adminUrl?, enabled? }` | 完整快照 |
 | `removeGateway` | `{ id }` | 完整快照 |
 | `setGatewayEnabled` | `{ id, enabled }` | 完整快照 |
 | `refreshModels` | `{ gatewayId }` | 完整快照 |
 | `setVisible` | `{ gatewayId, id, visible }` | 完整快照 |
-| `setAllVisible` | `{ gatewayId, visible }` | 完整快照 |
+| `setAllVisible` | `{ gatewayId, visible, ids?: string[] }` | 完整快照 |
 | `keepRoutingGroups` | `{ gatewayId }` | `{ kept, hid, ...快照 }` |
 | `move` | `{ gatewayId, id, dir: "up"\|"down" }` | 完整快照 |
-| `setOrder` | `{ gatewayId, order: string[] }` | 完整快照 |
+| `setOrder` | `{ gatewayId, order: string[] }`（兼容旧字段 `ids`） | 完整快照 |
 | `resetOrder` | `{ gatewayId }` | 完整快照 |
-| `quota` | — | `{ gateways: GatewayQuota[] }` |
+| `quota` | `{ force?: boolean }`（默认 15 秒 TTL 缓存，`force: true` 强制重读） | `{ gateways: GatewayQuota[] }` |
 | `routeGroups` | `{ gatewayId? }` | `{ groups: [{ id, name, members: [{ provider, model, name, accounts, ready }] }] }` |
-| `probe` | `{ baseUrl?, apiKey? }` | `{ models, modelError, quota, mcpServers, mcpError, checkedAt }` |
-| `mcpList` | `{ gatewayId }` | `{ servers, rows, lastError }` |
-| `mcpSync` | `{ gatewayId }` | `{ added, skipped, replaced, servers, restartRequired }` |
-| `mcpSetEnabled` | `{ id, enabled }` | `{ changed }` |
+| `usage` | `{ gatewayId, period? }` | 网关用量摘要与请求列表（透传网关数据） |
+| `probe` | `{ gatewayId?, baseUrl?, apiKey?, adminKey?, adminBaseUrl? }` | `{ models, modelError, quota: { key, lastError, alerts, allowanceSource }, mcpServers, mcpError, checkedAt }` |
+| `mcpList` | `{ gatewayId }` | `{ gatewayId, servers, hub, rows, lastError }` |
+| `mcpSync` | `{ gatewayId }` | `{ added, replaced, removed, skipped, servers, hub, restartRequired, patchPath }` |
+| `mcpSetEnabled` | `{ gatewayId, id, enabled }` | `{ rows }` |
+| `consoleApi` | `{ gatewayId, path, method?, body? }` | 转发到网关控制台；`path` 必须以 `/api/` 开头，且不得经 `..`、百分号编码或反斜杠逃逸出该前缀 |
+| `consoleIcon` | `{ gatewayId, name }` | `{ name, found, kind?, data?, error? }` |
+| `vendorBundle` | — | `{ css, kernel, usageI18n, usageClient, i18n, context, page, globals, app: "" }` |
+| `build` | — | `{ id, version, stamp }` |
 
-`apiKey` 只写不读：`saveGateway` 接受它，`status`/`gateways` 永远不回显，只给 `keyConfigured: boolean`。保存时 `apiKey` 为空表示「保持已存的密钥不变」。
+`probe` 取密钥的规则：带 `gatewayId` 时只能解析到该网关，未知 id 报「没有网关 …」，
+表单留空的 `apiKey` / `adminKey` 只回退到该网关自己的存储值；带 `baseUrl` 但没有
+`gatewayId` 的草稿视为新网关，绝不借用任何已存密钥或管理配置。
+
+`apiKey` / `adminKey` 只写不读：`saveGateway` 接受它们，`status`/`gateways` 永远不回显明文（只给 `keyConfigured` / `adminKeyConfigured: boolean`），也不回传 `adminUrl`。保存时 `apiKey` / `adminKey` 为空表示「保持已存的密钥不变」。设置文件 `settings.json` 以仅属主可读写的权限写入（POSIX 0600）。
 
 ## `status` 形态
 
@@ -79,7 +91,8 @@ displayName           = "Magpie-" + name
       "providerId": "dsh-magpie-gw-1", // DSH provider id
       "displayName": "Magpie-Runic",   // 选择器里显示的名字
       "baseUrl": "https://magpie.starss.cc/v1",
-      "adminUrl": "https://magpie.starss.cc/?k=…",
+      "adminBaseUrl": "",
+      "adminKeyConfigured": false,
       "enabled": true,
       "keyConfigured": true,
       "keyName": "Runic",              // 网关给这把钥匙起的名字
@@ -214,18 +227,54 @@ displayName           = "Magpie-" + name
 
 第一版把 35 个条目直接当 35 张卡渲染，结果一屏都叫「窗口」——这正是分组要解决的问题。
 
-## 适配器义务
+## 路由义务
 
-对每个已启用的网关，宿主按该网关的 provider id 注册适配器：
+对每个已启用的网关，宿主把该网关写成 `llm-pi-ai` 的一条 route（见「概念」）：
 
-- `listModels(provider)` 只返回该网关中 `visible` 的模型。
-- 每个模型的 `id` 等于网关自己的 id（**不剥离 `auto/`**），因为网关要收到的就是这个 id，这也是 `dsh-magpie-connect` 的注册格式。
-- `name` 为 `display_name + " · " + owned_by`；若网关自己的 `magpie_label` 已含 ` · ` 标记，则原样采用。
+- route 只包含该网关中 `visible` 的模型；隐藏全部模型或网关停用/删除时，对应 route 被移除。
+- 每个模型的 `id` 等于网关自己的 id（**不剥离 `auto/`**），因为网关要收到的就是这个 id。
+- `name` 为 `display_name + " · " + owned_by`；若网关自己的 `magpie_label` 已含 ` · ` 标记，则原样采用；路由组标 ` · routing group`。
+- 模型带 `contextWindow`、`maxTokens`、`input` 与 `reasoningEfforts`；密钥只通过 `apiKeyEnv` 引用保存在 `ctx.credentials`，route 文档不含明文。
+
+## MCP 同步
+
+网关的 MCP 目标是按网关计算的：
+
+1. `GET <apiRoot>/magpie/mcp` 读取独立端点；若响应自带 `hub` / `mcpHub` / `hubPath` / `hubUrl` 字段则直接采纳。
+2. 否则，配置了 `adminKey` 时读管理端 `GET /api/library` 的 `mcpHub`、`hubPath`、`hubName`。
+3. 仍未知时（无管理密钥或管理端无该字段），向 `<origin>/mcp/magpie/hub` 发 MCP `initialize`，响应 `result.instructions` 以网关的 hub 关闭文案（`magpie's MCP hub is off…`）开头则视为关闭，否则视为开启。
+
+hub 开启时：
+
+- `servers` 只返回一项 hub（`hub: { name, title, path, url }`，`servers[0].hub === true`），`mcpSync` 只写 hub 行；hub 关闭时 `hub: null`，返回并同步各独立端点。
+- hub 地址统一规范化为 `<origin>/mcp/magpie/hub`（去掉尾斜杠；管理端 `hubPath: "/mcp/magpie/hub/"` 也按此处理）。
+
+写入 profile patch 的行格式（官方 `@deepseek-ai/dsh-mcp-manager/server` 行）：
+
+```yaml
+- insert:
+    - id: magpie-mcp-gw-1-hub          # hub：magpie-mcp-<网关 slug>-hub；独立端点：magpie-mcp-<网关 slug>-<serverName>
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: magpie-hub-gw-1    # hub：magpie-hub-<网关 slug>；符合 [A-Za-z0-9_-]{1,32}，全局唯一
+        transport: streamable-http
+        url: https://magpie.example/mcp/magpie/hub
+        headers:
+          Authorization: "Bearer ${credential:MCP_MAGPIE_HUB_GW_1_TOKEN}"
+```
+
+- 密钥写入 `ctx.credentials`，引用名按官方规则 `MCP_<SERVERNAME>_TOKEN`（大写，非 `[A-Z0-9_]` 字符转 `_`）；`ctx.credentials` 不可用或写入失败时回退为明文 `Bearer <key>`。凭据引用格式可被官方 `@deepseek-ai/dsh-client-ui-connectors` 识别为已保存的 token。
+- 行级开关是 `disabled: true`，`config` 中**不写** `enabled`（官方 server row schema 拒绝 `config.enabled`）。
+- 清理规则：只处理 `id` 以 `magpie-mcp-` 开头且 `name` 为 `@deepseek-ai/dsh-mcp-manager/server` 或 `@deepseek-ai/dsh-mcp-client` 的行；同步时删除当前网关不再需要的旧行（含旧 `dsh-mcp-client` 行），保留其他网关当前命名空间（`magpie-mcp-<其他网关 slug>-`）的行与任何外部/手写行。
+- 更新已存在的同 id 行时保留其 `disabled` 状态与未知的扩展配置字段；写入前备份 `cordis.patch.yml.bak-dsh-magpie`，文件采用临时文件 + rename 原子替换。
+- `mcpList.servers` 在 hub 开启时只有 hub 一项；`probe.mcpServers` 同样是有效目标数（hub 开启时为 1）。
+- `skipped[]` 原因：`该 id 已被其他行占用，未覆盖`、`serverName 已被其他 MCP 行占用，未覆盖`、`serverName 重复，未写入`。
+- `mcpSetEnabled` 对 profile patch 中任意 `insert` 组的行 id 设置/移除 `disabled`，返回该网关的 `rows`（含 `id, serverName, url, enabled, managed, package, hub`）。
 
 ## 界面归属
 
 | 界面 | 负责什么 |
 |---|---|
-| 设置 → Magpie 网关 | 网关列表：新增、删除、**启用/停用**、连接字段（地址、密钥、管理界面 URL）。**不显示额度。** |
-| 左侧栏 → 网关管理（`main` 面板） | 每个网关一块：连接状态、用量统计、**按供应商分组的额度卡**、MCP 同步、打开管理界面。 |
-| 输入框模型标签 | 悬停显示当前网关的额度摘要。 |
+| 设置 → Magpie 网关 | 网关列表：新增、删除、**启用/停用**、连接字段（名称、API 地址、网关密钥、管理密钥、管理页地址）、模型显隐与顺序、MCP 同步。**不显示额度。** |
+| 左侧栏 → 网关管理（`main` 面板） | 网关列表与切换、状态/刷新、**内嵌官方用量控制台**（Overview / Requests / Context，含按供应商分组的额度卡）。 |
+| 输入框模型标签 | 悬停弹出额度卡片，显示当前网关的用量、额度与告警。 |

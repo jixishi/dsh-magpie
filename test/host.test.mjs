@@ -84,11 +84,13 @@ const CONSOLE_CARDS = [
 ]
 
 function startGateway() {
-  const state = { calls: 0, lastAuth: '' }
+  const state = { calls: 0, lastAuth: '', modelAuth: '', meCalls: 0, adminSignins: 0, hubEnabled: false, libraryCalls: 0, hubProbes: 0 }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x')
     state.calls += 1
     state.lastAuth = String(req.headers.authorization || '')
+    if (url.pathname.endsWith('/models')) state.modelAuth = state.lastAuth
+    if (url.pathname.endsWith('/magpie/me')) state.meCalls += 1
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' })
       res.end(JSON.stringify(body))
@@ -96,6 +98,7 @@ function startGateway() {
     // The console's sign-in: the same exchange a browser makes, answered with
     // the session cookie every API route reads.
     if (url.pathname === '/' && url.searchParams.get('k') === 'admin-key') {
+      state.adminSignins += 1
       res.writeHead(303, { 'set-cookie': 'magpie_session=admin-key; Path=/' })
       res.end()
       return
@@ -128,6 +131,33 @@ function startGateway() {
     }
     if (url.pathname.endsWith('/magpie/mcp')) {
       send(200, { servers: [{ name: 'search', title: 'Search', path: '/mcp/magpie/search' }] })
+      return
+    }
+    if (url.pathname.endsWith('/api/library')) {
+      state.libraryCalls += 1
+      send(200, state.hubEnabled
+        ? { mcpHub: true, hubPath: '/mcp/magpie/hub/', hubName: 'Test Hub' }
+        : { mcpHub: false })
+      return
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/mcp/magpie/hub')) {
+      state.hubProbes += 1
+      send(200, {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'magpie', title: 'Magpie MCP hub', version: '9.9.9' },
+          instructions: state.hubEnabled
+            ? 'The tools of every MCP server in magpie\'s Library, each named <server>__<tool>. Add servers in magpie\'s Library → MCP.'
+            : 'magpie\'s MCP hub is off, so it runs no server\'s tools: turn it on in magpie\'s Library → MCP',
+        },
+      })
+      return
+    }
+    if (url.pathname.endsWith('/api/whoami')) {
+      send(200, { cookie: String(req.headers.cookie || ''), path: url.pathname })
       return
     }
     send(404, { error: 'no route' })
@@ -330,8 +360,11 @@ await check('status 给出两个网关，且不回显密钥', async () => {
   }
   const first = status.gateways.find(row => row.id === 'gw-1')
   assert.equal(first.displayName, 'Magpie-Starss')
-  assert.equal(first.adminUrl, consoleUrl)
+  assert.equal(first.adminUrl, undefined, 'status 不应回传管理界面 URL')
   assert.equal(first.keyConfigured, true)
+  const serialized = JSON.stringify(status)
+  assert.ok(!serialized.includes('test-key'), 'status 泄漏了网关密钥')
+  assert.ok(!serialized.includes('admin-key'), 'status 泄漏了管理密钥')
   return `configured=${status.configured}`
 })
 
@@ -387,6 +420,64 @@ await check('move 与 resetOrder 只改顺序，不改显隐', async () => {
   order = routeModels(plugin, 'dsh-magpie-gw-1').map(m => m.id)
   assert.equal(order[0], 'auto/alpha')
   return '顺序可移可复位'
+})
+
+await check('setOrder 接受契约字段 order，并兼容旧字段 ids', async () => {
+  const order = ['direct/delta', 'direct/charlie', 'auto/beta', 'auto/alpha']
+  await callOp(plugin, 'setOrder', { gatewayId: 'gw-1', order })
+  assert.deepEqual(routeModels(plugin, 'dsh-magpie-gw-1').map(m => m.id), order)
+  const legacy = ['auto/alpha', 'auto/beta', 'direct/charlie', 'direct/delta']
+  await callOp(plugin, 'setOrder', { gatewayId: 'gw-1', ids: legacy })
+  assert.deepEqual(routeModels(plugin, 'dsh-magpie-gw-1').map(m => m.id), legacy)
+  await callOp(plugin, 'resetOrder', { gatewayId: 'gw-1' })
+  return 'order + ids 都生效'
+})
+
+await check('probe 按 gatewayId 取同一网关的密钥与管理配置，不跨网关借用', async () => {
+  gateway.state.modelAuth = ''
+  gateway.state.adminSignins = 0
+  const value = await callOp(plugin, 'probe', { gatewayId: 'gw-3' })
+  assert.equal(gateway.state.modelAuth, 'Bearer console-key', 'probe 没有用 gw-3 的密钥')
+  assert.equal(value.quota.allowanceSource, 'console', 'probe 没有携带 gw-3 的管理密钥')
+  assert.equal(value.quota.key, 'TestKey')
+  assert.equal(value.models, MODELS.length)
+  assert.equal(value.keyName, undefined, 'probe 返回了旧字段 keyName')
+
+  gateway.state.modelAuth = ''
+  gateway.state.adminSignins = 0
+  const keyOnly = await callOp(plugin, 'probe', { gatewayId: 'gw-1' })
+  assert.equal(gateway.state.modelAuth, 'Bearer test-key')
+  assert.equal(gateway.state.adminSignins, 0, 'gw-1 的 probe 混入了其他网关的管理密钥')
+  assert.equal(keyOnly.quota.allowanceSource, 'key', 'gw-1 的 probe 混入了其他网关的管理配置')
+  assert.ok(Array.isArray(keyOnly.quota.alerts))
+
+  // A new draft (explicit baseUrl, no gatewayId) must not borrow any saved key.
+  let missingKey = ''
+  try {
+    await callOp(plugin, 'probe', { baseUrl, apiKey: '' })
+  } catch (error) {
+    missingKey = error.message
+  }
+  assert.match(missingKey, /请先填写网关密钥/, '新网关草稿错误地借用了已存密钥：' + missingKey)
+
+  let unknown = ''
+  try {
+    await callOp(plugin, 'probe', { gatewayId: 'missing' })
+  } catch (error) {
+    unknown = error.message
+  }
+  assert.match(unknown, /没有网关 missing/)
+  return 'gw-3 console-key + admin; gw-1 key only'
+})
+
+await check('quota 读取有 TTL，force 才强制重读', async () => {
+  await callOp(plugin, 'quota', { force: true })
+  const base = gateway.state.meCalls
+  await callOp(plugin, 'quota')
+  assert.equal(gateway.state.meCalls, base, 'TTL 内重复 quota 又请求了网关')
+  await callOp(plugin, 'quota', { force: true })
+  assert.ok(gateway.state.meCalls > base, 'force 没有触发重读')
+  return `me ${base} -> ${gateway.state.meCalls}`
 })
 
 await check('quota 按网关返回，卡片按供应商分组且账号合并', async () => {
@@ -477,15 +568,18 @@ await check('dsh-go 原生状态条与额度面板注册并推送真实数据', 
   return strip.text + ' / ' + panel.rows.length + ' 行'
 })
 
-await check('MCP 列表按网关读取', async () => {
+await check('MCP 列表按网关读取（hub 关闭时列出独立端点）', async () => {
+  const probes = gateway.state.hubProbes
   const value = await callOp(plugin, 'mcpList', { gatewayId: 'gw-1' })
   assert.equal(value.servers.length, 1)
   assert.equal(value.gatewayId, 'gw-1')
+  assert.equal(value.hub, null)
   assert.match(value.servers[0].url, /\/mcp\/magpie\/search$/)
+  assert.ok(gateway.state.hubProbes > probes, '没有探测 hub 开关')
   return value.servers[0].url
 })
 
-await check('MCP 同步写入 mcp-client 行，不覆盖别人的行', async () => {
+await check('MCP 同步写入 mcp-manager/server 行，密钥走凭据引用，不覆盖别人的行', async () => {
   const patchPath = join(home, 'profiles', 'desktop', 'cordis.patch.yml')
   // A patch layer is a sequence of groups, each holding an `insert` sequence.
   await writeFile(patchPath, [
@@ -499,11 +593,94 @@ await check('MCP 同步写入 mcp-client 行，不覆盖别人的行', async () 
     '',
   ].join('\n'), 'utf8')
   const value = await callOp(plugin, 'mcpSync', { gatewayId: 'gw-1' })
-  assert.ok(value.added.length > 0, '没有写入任何行')
+  assert.deepEqual(value.added, ['magpie-mcp-gw-1-search'])
+  assert.equal(value.restartRequired, true)
   const text = await readFile(patchPath, 'utf8')
-  assert.match(text, /magpie-mcp-search/)
+  assert.match(text, /magpie-mcp-gw-1-search/)
+  assert.match(text, /@deepseek-ai\/dsh-mcp-manager\/server/, '没有写成官方 server 行')
+  assert.match(text, /serverName: search/)
+  assert.match(text, /Bearer \$\{credential:MCP_SEARCH_TOKEN\}/, 'Authorization 没有使用凭据引用：' + text)
+  assert.ok(!text.includes('test-key'), '网关密钥明文写进了 patch')
   assert.match(text, /foreign-mcp/, '把别人的行弄丢了')
+  assert.equal(plugin.credentials.peek('MCP_SEARCH_TOKEN'), 'test-key')
   return `added ${value.added.length}`
+})
+
+await check('网关配置 hub 后只同步 hub 行，并清理本插件的旧行', async () => {
+  const patchPath = join(home, 'profiles', 'desktop', 'cordis.patch.yml')
+  const oldUrl = `http://127.0.0.1:${gateway.port}/mcp/magpie/web-search`
+  await writeFile(patchPath, [
+    '- insert:',
+    '    - id: magpie-mcp-magpie-web-search',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: magpie-web-search',
+    '        transport: streamable-http',
+    `        url: ${oldUrl}`,
+    '        headers:',
+    '          Authorization: Bearer test-key',
+    '    - id: foreign-mcp',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: foreign',
+    '        transport: streamable-http',
+    '        url: https://elsewhere.test/mcp',
+    '- insert:',
+    '    - id: magpie-mcp-magpie',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: magpie',
+    '        transport: streamable-http',
+    '        url: http://127.0.0.1:8000/mcp/magpie/hub/dsh',
+    '',
+  ].join('\n'), 'utf8')
+  gateway.state.hubEnabled = true
+  const list = await callOp(plugin, 'mcpList', { gatewayId: 'gw-1' })
+  assert.equal(list.servers.length, 1, 'hub 开启时不应再列出独立端点')
+  assert.equal(list.servers[0].hub, true)
+  assert.match(list.servers[0].url, /\/mcp\/magpie\/hub$/)
+  assert.ok(list.hub && list.hub.url === list.servers[0].url)
+
+  const value = await callOp(plugin, 'mcpSync', { gatewayId: 'gw-1' })
+  assert.ok(value.added.includes('magpie-mcp-gw-1-hub'), '没有写入 hub 行：' + JSON.stringify(value))
+  assert.ok(value.removed.includes('magpie-mcp-magpie-web-search'), '旧的分端点行未清理')
+  assert.ok(value.removed.includes('magpie-mcp-magpie'), '旧的 hub 行未清理')
+  const text = await readFile(patchPath, 'utf8')
+  assert.match(text, /@deepseek-ai\/dsh-mcp-manager\/server/)
+  assert.match(text, /serverName: magpie-hub-gw-1/)
+  assert.match(text, new RegExp(`url: http://127\\.0\\.0\\.1:${gateway.port}/mcp/magpie/hub`))
+  assert.match(text, /Bearer \$\{credential:MCP_MAGPIE_HUB_GW_1_TOKEN\}/)
+  assert.ok(!text.includes('magpie-mcp-magpie-web-search'), '旧的独立端点行还在')
+  assert.ok(!text.includes('magpie-mcp-magpie\n'), '旧的 hub 行还在')
+  assert.match(text, /foreign-mcp/, '把外部行清掉了')
+  assert.equal(plugin.credentials.peek('MCP_MAGPIE_HUB_GW_1_TOKEN'), 'test-key')
+  return `added ${value.added.length}, removed ${value.removed.length}`
+})
+
+await check('有管理密钥时优先读 /api/library，且多网关同步互不清理', async () => {
+  const patchPath = join(home, 'profiles', 'desktop', 'cordis.patch.yml')
+  const libraryBefore = gateway.state.libraryCalls
+  const probesBefore = gateway.state.hubProbes
+  const list = await callOp(plugin, 'mcpList', { gatewayId: 'gw-3' })
+  assert.ok(gateway.state.libraryCalls > libraryBefore, '没有读管理端 /api/library')
+  assert.equal(gateway.state.hubProbes, probesBefore, '管理端已给出结论却又探测了 hub')
+  assert.equal(list.servers.length, 1)
+  assert.equal(list.hub.title, 'Test Hub')
+  assert.match(list.servers[0].url, /\/mcp\/magpie\/hub$/)
+
+  const value = await callOp(plugin, 'mcpSync', { gatewayId: 'gw-3' })
+  assert.ok(value.added.includes('magpie-mcp-gw-3-hub'))
+  const text = await readFile(patchPath, 'utf8')
+  assert.match(text, /magpie-mcp-gw-3-hub/)
+  assert.match(text, /magpie-mcp-gw-1-hub/, '同步 gw-3 把 gw-1 的行清掉了')
+  assert.match(text, /foreign-mcp/)
+  const off = await callOp(plugin, 'mcpSetEnabled', { gatewayId: 'gw-3', id: 'magpie-mcp-gw-3-hub', enabled: false })
+  assert.equal(off.rows.find(row => row.id === 'magpie-mcp-gw-3-hub').enabled, false)
+  assert.match(await readFile(patchPath, 'utf8'), /disabled: true/)
+  const on = await callOp(plugin, 'mcpSetEnabled', { gatewayId: 'gw-3', id: 'magpie-mcp-gw-3-hub', enabled: true })
+  assert.equal(on.rows.find(row => row.id === 'magpie-mcp-gw-3-hub').enabled, true)
+  gateway.state.hubEnabled = false
+  return 'admin 优先 + 网关行隔离 + 行开关'
 })
 
 await check('saveGateway 增删改与启用开关都在真实回执里', async () => {
@@ -548,13 +725,14 @@ await check('保存一个可用网关后，它的 MCP 服务自动登记（无�
 
   const patchPath = join(freshHome, 'profiles', 'desktop', 'cordis.patch.yml')
   const text = await readFile(patchPath, 'utf8')
-  assert.match(text, /magpie-mcp-search/, 'MCP 行没有自动写入')
-  assert.match(text, /@deepseek-ai\/dsh-mcp-client/, '没有写成 mcp-client 行')
+  assert.match(text, /magpie-mcp-gw-1-search/, 'MCP 行没有自动写入')
+  assert.match(text, /@deepseek-ai\/dsh-mcp-manager\/server/, '没有写成官方 server 行')
+  assert.equal(fresh.credentials.peek('MCP_SEARCH_TOKEN'), 'auto-key')
 
   // Provisioning happens once: saving again must not duplicate the row.
   await callOp(fresh, 'saveGateway', { id: 'gw-1', name: 'Auto' })
   const again = await readFile(patchPath, 'utf8')
-  const occurrences = again.split('magpie-mcp-search').length - 1
+  const occurrences = again.split('magpie-mcp-gw-1-search').length - 1
   assert.equal(occurrences, 1, `自动登记重复了：出现 ${occurrences} 次`)
   return '写入 1 条，重复保存不叠加'
 })
@@ -570,6 +748,95 @@ await check('没有插件请求头时 HTTP 路由直接拒绝', async () => {
   assert.equal(status, 403)
   assert.equal(JSON.parse(payload).ok, false)
   return '403'
+})
+
+await check('HTTP 边界按 lang 本地化英文错误与配额文案', async () => {
+  const post = body => new Promise((resolve, reject) => {
+    const spec = plugin.routes.get('/dsh-magpie/api')
+    const req = {
+      method: 'POST',
+      headers: { 'x-dsh-plugin': 'dsh-magpie' },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) },
+    }
+    const res = {
+      writeHead() {},
+      end(text) {
+        try { resolve(JSON.parse(text)) } catch (error) { reject(error) }
+      },
+    }
+    spec.handler(req, res).catch(reject)
+  })
+  const errZh = await post({ op: 'consoleApi', gatewayId: 'no-such-gateway', path: '/api/whoami' })
+  assert.equal(errZh.ok, false)
+  assert.match(errZh.error, /没有网关 no-such-gateway/)
+  const errEn = await post({ op: 'consoleApi', lang: 'en', gatewayId: 'no-such-gateway', path: '/api/whoami' })
+  assert.equal(errEn.ok, false)
+  assert.equal(errEn.error, 'No gateway no-such-gateway', '英文错误未本地化：' + errEn.error)
+  const quotaEn = await post({ op: 'quota', lang: 'en' })
+  assert.equal(quotaEn.ok, true)
+  const windowsEn = quotaEn.value.gateways.flatMap(g => (g.cards || []).flatMap(c => (c.accounts || []).flatMap(a => a.windows || [])))
+  const resetsEn = windowsEn.map(w => w.resetsIn).filter(Boolean)
+  assert.ok(resetsEn.length > 0, '配额窗口没有 resetsIn')
+  assert.ok(resetsEn.every(text => /^in \d+ (min|h|d)$|^expired$/.test(text)), '英文 resetsIn 不符合预期：' + resetsEn.join(', '))
+  const quotaZh = await post({ op: 'quota' })
+  const windowsZh = quotaZh.value.gateways.flatMap(g => (g.cards || []).flatMap(c => (c.accounts || []).flatMap(a => a.windows || [])))
+  assert.ok(windowsZh.some(w => /天/.test(w.resetsIn || '')), '默认中文配额 resetsIn 未保持中文')
+  return resetsEn[0] + ' / zh ' + windowsZh.find(w => w.resetsIn).resetsIn
+})
+
+await check('consoleApi 按显式 gatewayId 读取对应网关，不再静默回退到第一个', async () => {
+  const answer = await callOp(plugin, 'consoleApi', { gatewayId: 'gw-3', path: '/api/whoami' })
+  assert.equal(answer.cookie, 'magpie_session=admin-key', '没有读到 gw-3 的管理会话：' + answer.cookie)
+  let message = ''
+  try {
+    await callOp(plugin, 'consoleApi', { gatewayId: 'no-such-gateway', path: '/api/whoami' })
+  } catch (error) {
+    message = error.message
+  }
+  assert.match(message, /没有网关 no-such-gateway/, '未知 gatewayId 没有报错：' + message)
+  for (const path of ['/api/../magpie/me', '/api/%2e%2e/magpie/me', '/api/x\\..\\y', '/not-api']) {
+    let rejected = ''
+    try {
+      await callOp(plugin, 'consoleApi', { gatewayId: 'gw-3', path })
+    } catch (error) {
+      rejected = error.message
+    }
+    assert.match(rejected, /只转发 \/api\/ 路径/, '路径越界未被拒绝：' + path)
+  }
+  return answer.cookie
+})
+
+await check('HTTP 路由拒绝跨源 Origin/Sec-Fetch-Site，同源放行', async () => {
+  const spec = plugin.routes.get('/dsh-magpie/api')
+  const send = headers => new Promise((resolve, reject) => {
+    const req = {
+      method: 'POST',
+      headers: { 'x-dsh-plugin': 'dsh-magpie', ...headers },
+      async *[Symbol.asyncIterator]() { yield Buffer.from('{"op":"status"}') },
+    }
+    let status = 0
+    let payload = ''
+    spec.handler(req, { writeHead(code) { status = code }, end(text) { payload = text } })
+      .then(() => resolve({ status, payload }))
+      .catch(reject)
+  })
+  const cross = await send({ host: '127.0.0.1:3000', origin: 'https://evil.test' })
+  assert.equal(cross.status, 403)
+  const site = await send({ host: '127.0.0.1:3000', 'sec-fetch-site': 'cross-site' })
+  assert.equal(site.status, 403)
+  const same = await send({ host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000', 'sec-fetch-site': 'same-origin' })
+  assert.equal(same.status, 200)
+  assert.equal(JSON.parse(same.payload).ok, true)
+  return 'cross 403 / same 200'
+})
+
+await check('vendorBundle 提供本地控制台资源且不再携带 app.js', async () => {
+  const bundle = await callOp(plugin, 'vendorBundle')
+  assert.equal(bundle.app, '', 'app.js 仍被返回')
+  assert.ok(typeof bundle.page === 'string' && bundle.page.length > 1000, '缺少 usage/page.js')
+  assert.ok(typeof bundle.kernel === 'string' && bundle.kernel.length > 100, '缺少 kernel.js')
+  assert.ok(typeof bundle.css === 'string' && bundle.css.length > 1000, '缺少控制台样式')
+  return `page ${bundle.page.length} / css ${bundle.css.length}`
 })
 
 gateway.server.close()

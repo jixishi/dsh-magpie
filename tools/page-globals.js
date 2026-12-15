@@ -3,6 +3,8 @@
 // exist on window as browser properties); app.js helpers we do not implement are
 // supplied as no-ops so a missing helper cannot abort a render.
 (function () {
+  // Follow the DSH language the runner was mounted with; zh keeps the original wording.
+  const magpieIsZh = () => String(window.__magpieLang || 'zh').toLowerCase().startsWith('zh')
   const ours = {
     el: function (tag, cls, text) {
   const node = document.createElement(tag)
@@ -49,7 +51,7 @@
   return function (n) {
     const value = n === undefined || n === null ? 0 : n
     if (typeof value !== 'number') return String(value)
-    if (format === null) format = new Intl.NumberFormat('zh-CN')
+    if (format === null) format = new Intl.NumberFormat(intlLang())
     return format.format(value)
   }
 })(),
@@ -270,7 +272,7 @@
   const head = el('div', 'subscription-head')
   const handle = el('button', 'ag-handle us-handle')
   handle.type = 'button'
-  handle.setAttribute('aria-label', '调整 ' + (first.name || group.key))
+  handle.setAttribute('aria-label', (magpieIsZh() ? '调整 ' : 'Adjust ') + (first.name || group.key))
   handle.append(icon(first.icon || 'generic'))
   head.append(handle, el('b', '', first.name || group.key))
 
@@ -283,7 +285,9 @@
     const more = el('button', 'text quota-more')
     more.type = 'button'
     more.setAttribute('aria-expanded', 'false')
-    const label = open => (open ? '收起其余 ' + hidden + ' 个账号' : '展开其余 ' + hidden + ' 个账号')
+    const label = open => (open
+      ? (magpieIsZh() ? '收起其余 ' + hidden + ' 个账号' : 'Collapse ' + hidden + ' more account' + (hidden === 1 ? '' : 's'))
+      : (magpieIsZh() ? '展开其余 ' + hidden + ' 个账号' : 'Show ' + hidden + ' more account' + (hidden === 1 ? '' : 's')))
     more.textContent = label(false)
     more.addEventListener('click', () => {
       const open = card.dataset.open === '1'
@@ -315,11 +319,11 @@
   if (every.length > 0) {
     const aggregate = el('div', 'quota-all')
     aggregate.dataset.fold = group.key
-    aggregate.append(el('span', 'quota-all-head', '全部 ' + rows.length + ' 个账号'))
+    aggregate.append(el('span', 'quota-all-head', magpieIsZh() ? '全部 ' + rows.length + ' 个账号' : 'All ' + rows.length + ' account' + (rows.length === 1 ? '' : 's')))
     for (const window of every) {
       const line = el('span', 'quota-all-w')
       line.append(el('span', 'quota-all-name', t(window.name)))
-      line.append(el('span', 'quota-all-n', window.display + ' · 已用 ' + window.percent + '%'))
+      line.append(el('span', 'quota-all-n', window.display + (magpieIsZh() ? ' · 已用 ' : ' · Used ') + window.percent + '%'))
       const bar = el('span', 'quota-all-bar')
       const fill = el('i')
       fill.style.width = window.percent + '%'
@@ -377,7 +381,7 @@
     sum += value
     seen = true
   }
-  return seen ? '合计 $' + sum.toFixed(2) : ''
+  return seen ? (magpieIsZh() ? '合计 $' : 'Total $') + sum.toFixed(2) : ''
 },
     quotaGroupWindows: function quotaGroupWindows(rows) {
   const byName = new Map()
@@ -453,7 +457,7 @@
     const when = new Date(window.resetsAt)
     if (!isNaN(when.getTime())) {
       const r = el('div', 'quota-reset')
-      r.append(el('span', '', '重置于 ' + when.toLocaleDateString(intlLang(), { month: 'short', day: 'numeric' })))
+      r.append(el('span', '', (magpieIsZh() ? '重置于 ' : 'Resets ') + when.toLocaleDateString(intlLang(), { month: 'short', day: 'numeric' })))
       wrap.append(r)
     }
   }
@@ -845,21 +849,21 @@
   }
   // A window's figure: what the card would print, one line.
   const textOf = (w) => {
-    if (w.unlimited) return '无限'
-    if (w.balance != null) return String(w.balance) + ' 剩余'
+    if (w.unlimited) return magpieIsZh() ? '无限' : 'Unlimited'
+    if (w.balance != null) return String(w.balance) + (magpieIsZh() ? ' 剩余' : ' left')
     if (w.display) return String(w.display)
     if (w.limit > 0) return (Number(w.amount) || 0) + ' / ' + w.limit + (w.unit ? ' ' + w.unit : '')
-    return '未报告额度'
+    return magpieIsZh() ? '未报告额度' : 'No allowance reported'
   }
   const resetOf = (w) => {
     if (!w || !w.resetsAt) return ''
     const at = new Date(w.resetsAt)
-    if (!(at > new Date())) return '重置时间已过'
+    if (!(at > new Date())) return magpieIsZh() ? '重置时间已过' : 'Reset time passed'
     const days = Math.floor((at - Date.now()) / 86400000)
     const hours = Math.floor(((at - Date.now()) % 86400000) / 3600000)
-    if (days > 0) return days + ' 天 ' + hours + ' 小时后重置'
+    if (days > 0) return magpieIsZh() ? days + ' 天 ' + hours + ' 小时后重置' : days + 'd ' + hours + 'h until reset'
     const mins = Math.floor(((at - Date.now()) % 3600000) / 60000)
-    return (hours > 0 ? hours + ' 小时 ' : '') + mins + ' 分钟后重置'
+    return magpieIsZh() ? (hours > 0 ? hours + ' 小时 ' : '') + mins + ' 分钟后重置' : (hours > 0 ? hours + 'h ' : '') + mins + 'm until reset'
   }
   // The windows most rows share, by their span, then the rest in one column.
   const spanOf = (name) => {
@@ -893,9 +897,9 @@
       c.textContent = label
       return c
     }
-    headRow.append(th('订阅', 'qt-sub'), th('账号', 'qt-acct'))
+    headRow.append(th(magpieIsZh() ? '订阅' : 'Subscription', 'qt-sub'), th(magpieIsZh() ? '账号' : 'Account', 'qt-acct'))
     for (const n of names) headRow.append(th(n, 'qt-w'))
-    if (rows.some(r => extra(r).length)) headRow.append(th('其他', 'qt-w'))
+    if (rows.some(r => extra(r).length)) headRow.append(th(magpieIsZh() ? '其他' : 'Other', 'qt-w'))
     const thead = el('thead'); thead.append(headRow); table.append(thead)
     const tbody = el('tbody')
     for (const { sub, ws } of rows) {
@@ -903,7 +907,7 @@
       if (sub.provider) tr.dataset.provider = sub.provider
       const s = el('td', 'qt-sub')
       const id = el('div', 'qt-id')
-      id.append(el('b', '', String(sub.name || sub.provider || '网关')))
+      id.append(el('b', '', String(sub.name || sub.provider || (magpieIsZh() ? '网关' : 'Gateway'))))
       s.append(id)
       if (sub.plan) s.append(el('div', 'qt-plan', String(sub.plan)))
       const a = el('td', 'qt-acct')
@@ -917,7 +921,7 @@
       } else if (ws.length === 0 && sub.balance != null) {
         // A wallet with no windows: the balance is the whole of what it has,
         // so it spans the row rather than sitting under one empty column.
-        const b = el('td', 'qt-msg', String(sub.balance) + ' 剩余')
+        const b = el('td', 'qt-msg', String(sub.balance) + (magpieIsZh() ? ' 剩余' : ' left'))
         b.colSpan = cols + 2
         tr.append(b)
       } else {
@@ -930,7 +934,7 @@
         if (cols > names.length) {
           const o = el('td', 'qt-w')
           for (const w of extra({ ws })) o.append(cell(w))
-          if (sub.balance != null) o.append(el('div', 'qt-fig', String(sub.balance) + ' 剩余'))
+          if (sub.balance != null) o.append(el('div', 'qt-fig', String(sub.balance) + (magpieIsZh() ? ' 剩余' : ' left')))
           tr.append(o)
         }
       }
@@ -963,7 +967,7 @@
   if (viewEl) {
     viewEl.hidden = !hasShare
     if (hasShare) {
-      viewEl.replaceChildren(...[['cards', '卡片'], ['table', '表格']].map(([v, label]) => {
+      viewEl.replaceChildren(...[['cards', magpieIsZh() ? '卡片' : 'Cards'], ['table', magpieIsZh() ? '表格' : 'Table']].map(([v, label]) => {
         const b = el('button', 'opt' + ((window.__quotaView === v) ? ' on' : ''), label)
         b.type = 'button'
         b.onclick = () => { if (window.__quotaView !== v) { window.__quotaView = v; if (typeof renderQuotas === 'function') renderQuotas() } }
@@ -974,7 +978,7 @@
   if (modeEl) {
     modeEl.hidden = !hasShare
     if (hasShare) {
-      modeEl.replaceChildren(...[[false, '已用'], [true, '剩余']].map(([left, label]) => {
+      modeEl.replaceChildren(...[[false, magpieIsZh() ? '已用' : 'Used'], [true, magpieIsZh() ? '剩余' : 'Left']].map(([left, label]) => {
         const b = el('button', 'opt' + (leftwards() === left ? ' on' : ''), label)
         b.type = 'button'
         b.onclick = () => {

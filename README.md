@@ -15,11 +15,11 @@ displayName = Magpie-<网关名称>          → 选择器里显示为「Magpie-
 
 所以两个网关不会抢同一个 provider id，模型选择器里也能一眼看出哪个模型来自哪个网关。
 
-**模型 id 用网关自己的 id，不做前缀剥离。** `auto/deepseek-v4.1-flash` 注册进去就是这个名字——这正是网关计费与用量的键，改写了会让用量页里的每一行都变成未知模型。这与 `dsh-magpie-connect` 的注册格式一致。
+**模型 id 用网关自己的 id，不做前缀剥离。** `auto/deepseek-v4.1-flash` 注册进去就是这个名字——这正是网关计费与用量的键，改写了会让用量页里的每一行都变成未知模型。
 
 ### 2. 悬停即见额度
 
-鼠标停在输入框的模型名上，原生 tooltip 给出这个密钥的用量：今日 / 7 天 / 30 天的调用次数与花费、额度告警。不弹浮层、不抢点击——那个位置属于选择器自己。
+鼠标停在输入框的模型名上，弹出额度卡片给出这个密钥的用量：今日 / 7 天 / 30 天的调用次数与花费、额度告警。卡片用 portal 渲染、只在悬停时出现，不抢点击——那个位置属于选择器自己。
 
 ### 3. 模型显隐与顺序，按供应商分 tab
 
@@ -42,14 +42,14 @@ Claude Opus 5.5 · corecode              ← 直连渠道
 
 ### 4. 网关 MCP 服务自动注册
 
-**配好网关那一刻，它的 MCP 服务就已经登记好了**——保存或启用一个网关时，插件读取网关自己提供的 MCP 列表，自动写成本 profile 里的普通 `@deepseek-ai/dsh-mcp-client` 行，之后由 MCP 管理器统一启停。设置页的「MCP 服务」是同一件事的可视化与手动重来。
+**配好网关那一刻，它的 MCP 服务就已经登记好了**——保存或启用一个网关时，插件读取网关的 MCP 信息，写成本 profile 里的官方 `@deepseek-ai/dsh-mcp-manager/server` 行（因此会出现在官方内置的「连接器 → 自定义 MCP 服务器」里），之后由 MCP 管理器统一启停。设置页的「MCP 服务」是同一件事的可视化与手动重来。
 
-- **只登记一次**：profile 里已有本插件的行就不再重复写入，重复保存不会叠加。
-- 只创建、只维护自己命名的行（`magpie-mcp-<name>`），**不会覆盖别人的 MCP 配置**。
+- **网关配置了 hub 时只同步 hub**：优先读管理端 `/api/library` 的 `mcpHub / hubPath`；没有管理密钥时向 `/mcp/magpie/hub` 发 MCP `initialize`，按网关关闭文案判断开关。hub 开启时只写一条 `magpie-mcp-<网关id>-hub`（`serverName: magpie-hub-<网关id>`，URL 为 `<网关 origin>/mcp/magpie/hub`，去掉尾斜杠），不再同步各独立端点；hub 关闭时同步各独立端点 `magpie-mcp-<网关id>-<serverName>`。
+- 只创建、更新和清理自己命名的行（`magpie-mcp-*`，且套餐为 `@deepseek-ai/dsh-mcp-manager/server` 或旧 `@deepseek-ai/dsh-mcp-client`）：同步 hub 时会清理本插件的旧行（含旧 `dsh-mcp-client` 行），但**不会覆盖或删除其他网关的行、外部/手写的 MCP 行**。
 - 写入前把 patch 文件备份成 `cordis.patch.yml.bak-dsh-magpie`。
-- 密钥由宿主写入时自动外置成 `{{SECRET_…}}`，patch 文件里不留明文。
+- 密钥通过官方凭据引用保存：patch 里只有 `Authorization: Bearer ${credential:MCP_<SERVERNAME>_TOKEN}`，密钥值写入 `ctx.credentials`；没有 credentials 服务或写入失败时回退明文 Bearer。
 - 两个列表（网关提供 / 已注册到 DSH）**默认折叠**，只是看一眼状态时不会铺满一页。
-- 新写入的行需要重启 DSH 才生效——patch 是启动时读的。
+- profile patch 由 DSH HMR 监听；若官方「连接器」列表没有立即刷新，重启 DSH 即可。
 
 ### 5. 左侧栏的网关管理面板
 
@@ -58,7 +58,7 @@ Claude Opus 5.5 · corecode              ← 直连渠道
 - 连接状态、密钥名、网关版本、模型数
 - 今日 / 7 天 / 30 天的调用与花费
 - **按供应商分组的额度卡**：一张卡一家供应商，卡内按账号分块，每块是该账号的窗口进度条、剩余百分比与重置倒计时——与网关自己的用量控制台同一套层级
-- 打开网关管理界面
+- 内嵌官方用量控制台：Overview / Requests / Context，含按供应商分组的额度卡
 
 额度与用量只在这里看；设置页只管**连接、模型、MCP**。
 
@@ -83,7 +83,8 @@ dsh plugin add link:/path/to/dsh-magpie
 | 名称 | 显示名后缀，即 `Magpie-<名称>`；留空时从地址推导 |
 | API 地址 | 网关根地址，带不带 `/v1` 都可以 |
 | 网关密钥 | 只写不读：保存后任何接口都不回传明文，界面只显示「已设置」 |
-| 管理界面 URL | 「网关管理」面板里那个按钮的目标；留空则按钮置灰 |
+| 管理密钥 | 管理页 `?k=` 后面的密钥，只写不读；用于换取控制台会话、读取更全的额度卡；留空则只用网关密钥能读到的数据 |
+| 管理页地址（可选） | 管理端与 API 不同址时填写（如 `http://192.168.2.16:8000`）；留空取 API 地址的 origin |
 | 启用 | 关掉则保留配置但不注册进 DSH |
 
 保存时密钥留空表示**保持原密钥不变**，所以改地址不必重填密钥。
@@ -98,18 +99,20 @@ dsh plugin add link:/path/to/dsh-magpie
 | 显示名还是旧的网关名 | 改名后刷新一次页面：DSH 在注册时捕获 provider 名 |
 | 面板显示「未配置」 | 该网关没有密钥，或已停用 |
 | 额度卡为空 | 网关的 `/magpie/quotas` 对受限密钥返回 403，此时面板隐藏卡片而不是报错 |
-| MCP 同步后未生效 | 写入的是 profile patch，需要重启 DSH 让行生效 |
+| MCP 同步后未生效 | 配置已写入 profile patch，DSH 通常自动重载；若官方「连接器」列表未刷新，重启 DSH 即可 |
 
 ## 开发
 
 ```bash
-node test/boot.test.mjs        # 启动安全性：空配置、旧版迁移、改名、停用、不可达
-node test/host.test.mjs        # 契约回归：多网关、显隐/顺序/tab 范围、额度分组、MCP 写入
-node test/client-render.mjs    # 真跑浏览器半：5 个界面位置 + 悬停额度 + 面板额度卡 + 设置页
-node test/live-gateway.mjs     # 对已配置网关的真实读取（需要 DSH_HOME 里有配置）
+npm run build                  # src/ → lib/（测试读 lib/，改 src/ 后先构建）
+npm test                       # pretest 自动构建，依次运行 host / boot / client-render
+node test/live-gateway.mjs     # 对已配置网关的真实读取（需要 DSH_HOME 里有配置；内存设置，不写真实配置）
 ```
 
-无构建步骤：`lib/index.js` 是宿主半，`lib/client.js` 是浏览器半（`window.__ModuleLoader__`），`docs/CONTRACT.md` 是两半之间的规范。
+`lib/index.js` 是宿主半，`lib/client.js` 是浏览器半（`window.__ModuleLoader__`），
+`tools/page-globals.js` 生成 `lib/usage-globals.js`，`src/vendor/` 复制到 `lib/vendor`
+（其中 `app.js` 仅作为 `tools/build-globals4.mjs` 的输入保留在 `src/`，不进入发布包）。
+`docs/CONTRACT.md` 是两半之间的规范。
 
 ## 许可
 

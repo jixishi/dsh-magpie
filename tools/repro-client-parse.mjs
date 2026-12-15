@@ -5,10 +5,12 @@
  * whichever form fails names the actual cause instead of guessing.
  */
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const bad = execFileSync('git', ['show', '11b4088:lib/client.js'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-writeFileSync('tools/.client-11b4088.js', bad, 'utf8')
+writeFileSync(join(tmpdir(), 'client-11b4088.js'), bad, 'utf8')
 
 const attempts = {
   'bare file': bad,

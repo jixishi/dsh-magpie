@@ -84,7 +84,7 @@ const STATUS = {
   gateways: [
     {
       id: 'gw-1', name: 'Starss', providerId: 'dsh-magpie-gw-1', displayName: 'Magpie-Starss',
-      baseUrl: 'https://gw.example/v1', adminUrl: 'https://gw.example/?k=abc', enabled: true,
+      baseUrl: 'https://gw.example/v1', adminBaseUrl: '', adminKeyConfigured: false, enabled: true,
       keyConfigured: true, keyName: 'Starss', version: '0.1.3728', lastError: '', refreshing: false, loadedAt: 1,
       counts: { total: 3, routingGroups: 2, visible: 2 },
       channels: { routingGroups: 2, channels: [{ name: 'corecode', count: 1 }] },
@@ -178,7 +178,7 @@ function makeFetch() {
         case 'adminData': return ADMIN
         case 'usage': return USAGE
         case 'mcpList': return MCP
-        case 'probe': return { models: 3, modelError: '', keyName: 'Starss', alerts: [], quotaError: '', mcpServers: 1, mcpError: '', checkedAt: 1 }
+        case 'probe': return { models: 3, modelError: '', quota: { key: 'Starss', alerts: [], lastError: '' }, mcpServers: 1, mcpError: '', checkedAt: 1 }
         default: return JSON.parse(JSON.stringify(STATUS))
       }
     })()
@@ -282,6 +282,17 @@ const mod = factory(name => (name === 'react' ? React : undefined))
 // ---------------------------------------------------------------------------
 
 const registrations = new Map()
+const localeListeners = new Set()
+let localeActive = 'zh'
+const localeService = {
+  register: () => () => {},
+  bind: () => key => key,
+  getSnapshot: () => ({ active: localeActive, locales: [{ id: 'zh' }, { id: 'en' }], revision: 0 }),
+  subscribe: listener => {
+    localeListeners.add(listener)
+    return () => { localeListeners.delete(listener) }
+  },
+}
 const ctx = {
   slots: {
     inject: (_name, cb) => { cb(); return () => {} },
@@ -292,7 +303,7 @@ const ctx = {
     },
   },
   effect: fn => { const c = fn(); return typeof c === 'function' ? c : () => {} },
-  locale: { register: () => () => {}, bind: () => key => key, getSnapshot: () => ({ id: 'zh' }) },
+  locale: localeService,
   logger: { info: () => {}, warn: () => {}, error: () => {} },
 }
 
@@ -699,6 +710,136 @@ check('没有路由组时退回整网关汇总（与路由组口径不同）', (
   const names = scope.rows.map(row => row.name)
   assert.ok(names.includes('限流窗口'), '整网关口径里没有 grok 的窗口：' + names.join(','))
   return names.join(' / ')
+})
+
+check('嵌入控制台的 consoleApi 调用携带所选网关的 gatewayId', () => {
+  assert.match(source, /call\('consoleApi', \{\s*gatewayId: gatewayId,/, 'consoleApi 没有传 gatewayId')
+  return 'gatewayId 已传递'
+})
+
+check('网关管理面板提供手动刷新按钮', () => {
+  const view = panel(Panel, {})
+  assert.match(view.text, /刷新/, '面板头部没有刷新按钮')
+  return '有刷新按钮'
+})
+
+function findElementByType(tree, name, depth = 0) {
+  if (tree === null || tree === undefined || typeof tree !== 'object' || depth > 80) return null
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const hit = findElementByType(child, name, depth + 1)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+  const { type, props } = tree
+  if (typeof type === 'function') {
+    if (type.name === name) return tree
+    if (type.prototype && typeof type.prototype.render === 'function') {
+      const instance = new type(props)
+      return findElementByType(instance.render(), name, depth + 1)
+    }
+    return findElementByType(type(props), name, depth + 1)
+  }
+  const children = props ? props.children : undefined
+  return children === undefined ? null : findElementByType(children, name, depth + 1)
+}
+
+check('客户端注入 DSH locale 服务', () => {
+  assert.ok(Array.isArray(mod.inject) && mod.inject.includes('locale'), 'exports.inject 缺少 locale')
+  return mod.inject.join(',')
+})
+
+check('嵌入控制台语言跟随 DSH locale，切换时更新', () => {
+  const setLocale = active => {
+    localeActive = active
+    for (const listener of [...localeListeners]) listener()
+  }
+  setLocale('zh')
+  const zhNode = findElementByType(Panel({}), 'MagpieUsagePage')
+  assert.ok(zhNode, '没找到 MagpieUsagePage')
+  assert.equal(zhNode.props.language, 'zh')
+  setLocale('en')
+  const enNode = findElementByType(Panel({}), 'MagpieUsagePage')
+  assert.equal(enNode.props.language, 'en')
+  setLocale('ja')
+  assert.equal(findElementByType(Panel({}), 'MagpieUsagePage').props.language, 'ja')
+  setLocale('de')
+  assert.equal(findElementByType(Panel({}), 'MagpieUsagePage').props.language, 'de')
+  setLocale('fr')
+  assert.equal(findElementByType(Panel({}), 'MagpieUsagePage').props.language, 'en', '无对应语言表时应回退英文')
+  setLocale('zh-TW')
+  assert.equal(findElementByType(Panel({}), 'MagpieUsagePage').props.language, 'zh', '中文变体统一用完整中文词表')
+  setLocale('zh')
+  return 'zh -> en -> ja -> de -> en -> zh'
+})
+
+check('runner 不再写死中文，且只把中文扩展词条并入 zh', () => {
+  assert.ok(!source.includes('locale = "zh"'), '仍写死 locale = "zh"')
+  assert.match(source, /var __mpLang =/, '缺少语言选择变量')
+  assert.match(source, /if \(__lang === "zh"\) window\.__magpieStrings\.zh/, '中文扩展词条未限定在 zh')
+  assert.ok(!source.includes('window.__magpieStrings[__lang] = Object.assign'), '仍把中文扩展词条并入当前语言')
+  return 'runner 语言动态化'
+})
+
+const switchLocale = active => {
+  localeActive = active
+  for (const listener of [...localeListeners]) listener()
+}
+
+check('插件自身界面跟随 DSH locale：设置页、网关面板与插槽标签切到英文', () => {
+  switchLocale('en')
+  const settings = panel(Settings, {})
+  assert.match(settings.text, /Magpie Gateway/, '设置页标题未切到英文')
+  assert.match(settings.text, /Gateways/, '网关列表卡片未切到英文')
+  assert.match(settings.text, /Add gateway/, '新增按钮未切到英文')
+  assert.ok(!/网关列表|还没有配置任何网关|新增网关|注册为/.test(settings.text), '设置页仍有中文界面文案：' + settings.text.replace(/\s+/g, ' ').slice(0, 160))
+  const consoleView = panel(Panel, {})
+  assert.match(consoleView.text, /Gateway Manager/, '网关管理面板标题未切到英文')
+  assert.match(consoleView.text, /Refresh/, '刷新按钮未切到英文')
+  assert.ok(!/网关管理|还没有配置任何网关|正在读取网关状态/.test(consoleView.text), '面板仍有中文界面文案：' + consoleView.text.replace(/\s+/g, ' ').slice(0, 160))
+  const sidebar = [...registrations.values()].find(entry => entry.options.name === 'sidebar.panellist')
+  const section = [...registrations.values()].find(entry => entry.options.name === 'settings.section')
+  assert.equal(sidebar.options.label(), 'Gateway Manager')
+  assert.equal(section.options.label(), 'Magpie Gateway')
+  switchLocale('zh')
+  const back = panel(Settings, {})
+  assert.match(back.text, /网关列表/, '切回中文后没有恢复中文')
+  assert.equal(sidebar.options.label(), '网关管理')
+  assert.equal(section.options.label(), 'Magpie 网关')
+  return 'zh -> en -> zh'
+})
+
+check('插件自身界面：悬停额度卡片与模型页卡片切到英文', () => {
+  switchLocale('en')
+  const view = panel(ModelLabel, {
+    provider: { id: 'dsh-magpie-gw-1', name: 'Magpie-Starss' },
+    model: { id: 'auto/alpha', name: 'Alpha · routing group' },
+    placement: 'trigger',
+    selected: true,
+  })
+  const label = view.elements.find(entry => entry?.props?.className === 'dsh-magpie-label')
+  assert.ok(label, '没有 label 元素')
+  const title = String(label.props['aria-label'] || '')
+  assert.match(title, /Today/, '悬停文案没有英文 Today：' + title)
+  assert.match(title, /Quota:/, '悬停文案没有英文 Quota：' + title)
+  assert.ok(!/今日|额度：|剩余|重置于/.test(title), '悬停文案仍有中文界面文案：' + title)
+  const providerView = panel(ProviderCard, {
+    provider: { id: 'dsh-magpie-gw-1', name: 'Magpie-Starss', settingsNs: 'dsh-magpie' },
+    configured: true,
+    keyConfigured: true,
+  })
+  assert.match(providerView.text, /Open Magpie Gateway settings/, '模型页卡片按钮未切英文')
+  assert.ok(!/已连接|网关模型已注册|供应商/.test(providerView.text), '模型页卡片仍有中文界面文案：' + providerView.text.replace(/\s+/g, ' ').slice(0, 120))
+  switchLocale('zh')
+  const back = panel(ModelLabel, {
+    provider: { id: 'dsh-magpie-gw-1', name: 'Magpie-Starss' },
+    model: { id: 'auto/alpha', name: 'Alpha · routing group' },
+    placement: 'trigger',
+  })
+  const backLabel = back.elements.find(entry => entry?.props?.className === 'dsh-magpie-label')
+  assert.match(String(backLabel.props['aria-label'] || ''), /今日/, '切回中文后悬停文案未恢复中文')
+  return title.split('\n')[0]
 })
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} failed`)
