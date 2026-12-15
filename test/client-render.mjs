@@ -564,5 +564,142 @@ check('侧栏图标接收 size/active 并渲染出 SVG', () => {
   return 'svg 已渲染'
 })
 
+// ---------------------------------------------------------------------------
+// The card's own numbers, on the gateway's own wording
+// ---------------------------------------------------------------------------
+
+/**
+ * The card's inputs in the shape the host sends them: the host has already
+ * turned the gateway's windows into shares, and a wallet stays a wallet.
+ *
+ * These are the live gateway's own figures: WorkBuddy AI's token window
+ * (1,158,330 of 100,000,000 tokens), its spent credits, L·smallbearrr's
+ * $5001.80 balance, and a QwenWork wallet reported as a window.
+ */
+const CARD_QUOTA = {
+  cards: [
+    {
+      provider: 'workbuddy-ai', name: 'WorkBuddy AI', kind: 'subscription', plan: 'Free plan', accountCount: 1,
+      accounts: [{
+        user: 'jixieshibe6@gmail.com', plan: 'Free plan',
+        windows: [
+          { name: 'Credits', kind: 'capped', used: 100, amount: 100, limit: 100, unit: 'credits', hasShare: true, usedPercent: 100, remainingPercent: 0, display: '100 / 100', count: '100 / 100' },
+          { name: 'deepseek-v4.1-flash tokens (est.)', kind: 'capped', used: 1.15833, amount: 1158330, limit: 100000000, hasShare: true, usedPercent: 1.15833, remainingPercent: 98.84167, display: '1.2M / ~100M', count: '1,158,330 / 100,000,000' },
+        ],
+      }],
+    },
+    {
+      provider: 'l-smallbearrr', name: 'L·smallbearrr', kind: 'subscription', plan: '', accountCount: 1,
+      accounts: [{ user: '', plan: '', balance: '$5001.80', windows: [] }],
+    },
+    {
+      provider: 'qwenwork', name: 'QwenWork', kind: 'subscription', plan: 'Free plan', accountCount: 1,
+      accounts: [{
+        user: 'dingtalk_08b52605', plan: 'Free plan',
+        windows: [{ name: 'Credits', kind: 'balance', used: 0, balance: 99.8822, unit: 'credits', hasShare: false, display: '' }],
+      }],
+    },
+    {
+      provider: 'grok', name: 'Grok', kind: 'subscription', plan: '', accountCount: 1,
+      accounts: [{
+        user: 'a@x', plan: '',
+        windows: [{ name: '7 days', kind: 'capped', used: 100, amount: 100, limit: 100, hasShare: true, usedPercent: 100, remainingPercent: 0, display: '100 / 100' }],
+      }],
+    },
+  ],
+}
+
+/** The live routing group of auto/deepseek-v4.1-flash, as the host reports it. */
+const CARD_GROUP = {
+  id: 'auto-deepseek-v4-1-flash',
+  name: 'DeepSeek V4.1 Flash',
+  members: [
+    { provider: 'l-smallbearrr', model: 'deepseek-4.1-flash-1017', name: 'L·smallbearrr', accounts: 1, ready: true },
+    { provider: 'workbuddy-ai', model: 'deepseek-v4.1-flash-sg', name: 'WorkBuddy AI', accounts: 3, ready: true },
+    { provider: 'cursor', model: 'deepseek-v4.1-flash', name: 'Cursor', accounts: 1, ready: true },
+  ],
+}
+
+const seam = globalThis.window.__dshMagpieQuota
+
+check('卡片计算暴露了测试接缝', () => {
+  assert.ok(seam, '没有 window.__dshMagpieQuota')
+  return 'seam'
+})
+
+check('路由组按模型 id 的 slug 认领，不受 owned_by 影响', () => {
+  // The catalogue names the upstream that answered last; that upstream's own
+  // model id is not the model's, so matching on it found nothing.
+  const group = seam.groupForModel([CARD_GROUP], 'l-smallbearrr', 'auto/deepseek-v4.1-flash')
+  assert.ok(group, '没有认领到路由组')
+  assert.equal(group.id, 'auto-deepseek-v4-1-flash')
+  return group.id
+})
+
+check('路由组模型只算组内上游，组外的额度不混进来', () => {
+  const scope = seam.tipWindows(CARD_QUOTA, '', { group: CARD_GROUP, view: 'whole' })
+  const names = scope.rows.map(row => row.name)
+  assert.ok(!names.includes('限流窗口'), '组外上游（grok）的窗口混进了卡片：' + names.join(','))
+  // The gateway calls this window an estimate, and the row says so: it is
+  // the tokens an account has spent today against a soft daily cap, not money
+  // left to spend.
+  assert.ok(names.includes('额度(token·估算)'), '没有 token 维度：' + names.join(','))
+  const token = scope.rows.find(row => row.name === '额度(token·估算)')
+  assert.match(token.state, /98\.8/, 'token 维度不是 98.8%：' + token.state)
+  return names.join(' / ')
+})
+
+check('有余额的部分显示成余额行，不被算成用尽', () => {
+  const scope = seam.tipWindows(CARD_QUOTA, '', { group: CARD_GROUP, view: 'whole' })
+  const names = scope.rows.map(row => row.name)
+  assert.ok(names.includes('余额'), '没有余额行：' + names.join(','))
+  const money = scope.rows.find(row => row.name === '余额')
+  assert.match(money.state, /5001\.80/, '余额行没有金额：' + money.state)
+  assert.equal(money.left, null, '余额行不该有百分比条')
+  assert.ok(!/L·smallbearrr/.test(money.state), '汇总视图余额行不该出现供应商名称：' + money.state)
+  assert.ok(!/L·smallbearrr/.test(money.title), '汇总视图余额行 title 不该出现供应商名称：' + money.title)
+  // The wallet reported as a window (QwenWork, 99.88 credits) is money too,
+  // and it must not be counted as a spent credits window.
+  const credits = scope.rows.find(row => row.name === '积分')
+  assert.ok(!/2 项用尽/.test(credits.state), '钱包被算成了用尽：' + credits.state)
+  return money.state
+})
+
+check('路由组卡片说明还有几家上游能接单', () => {
+  const scope = seam.tipWindows(CARD_QUOTA, '', { group: CARD_GROUP, view: 'whole' })
+  assert.ok(scope.status, '没有路由组状态')
+  assert.equal(scope.status.total, 3)
+  // L·smallbearrr still has money; WorkBuddy AI's credits are spent (one spent
+  // window gates the account, exactly as the console gates it); Cursor says
+  // nothing at all.
+  assert.equal(scope.status.usable, 1, `可用 ${scope.status.usable}`)
+  assert.equal(scope.status.spent, 1, `用尽 ${scope.status.spent}`)
+  assert.equal(scope.status.unknown, 1, `无数据 ${scope.status.unknown}`)
+  return `${scope.status.usable}/${scope.status.total} 可用`
+})
+
+check('同一家上游有多个成员型号时，组状态按上游去重', () => {
+  const group = {
+    ...CARD_GROUP,
+    members: [
+      ...CARD_GROUP.members,
+      { provider: 'l-smallbearrr', model: 'deepseek-4.1-flash-alt', name: 'L·smallbearrr', accounts: 1, ready: true },
+    ],
+  }
+  const scope = seam.tipWindows(CARD_QUOTA, '', { group, view: 'whole' })
+  assert.equal(scope.status.total, 3, '上游数：' + scope.status.total)
+  assert.equal(scope.status.usable, 1, '可用：' + scope.status.usable)
+  assert.equal(scope.status.spent, 1, '用尽：' + scope.status.spent)
+  assert.equal(scope.status.unknown, 1, '无数据：' + scope.status.unknown)
+  return scope.status.rows.map(row => row.provider).join(' / ')
+})
+
+check('没有路由组时退回整网关汇总（与路由组口径不同）', () => {
+  const scope = seam.tipWindows(CARD_QUOTA, '', { group: null, view: 'whole' })
+  const names = scope.rows.map(row => row.name)
+  assert.ok(names.includes('限流窗口'), '整网关口径里没有 grok 的窗口：' + names.join(','))
+  return names.join(' / ')
+})
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} failed`)
 process.exit(failures === 0 ? 0 : 1)

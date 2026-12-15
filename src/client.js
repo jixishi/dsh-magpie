@@ -204,11 +204,18 @@
       const entry = asObject(win)
       const used = asNum(entry.used)
       const limit = asNum(entry.limit)
+      const amount = asNum(entry.amount)
       const remaining = asNum(entry.remaining)
+      const balance = asNum(entry.balance)
+      // The host says whether the window has a scale at all: a wallet's balance
+      // and a vendor's own text row have none, so there is no percentage to
+      // report and no bar to draw — and they must not be read as "nothing left".
+      const shared = entry.hasShare !== false
       let usedPct = asNum(entry.usedPercent)
       let remainingPct = asNum(entry.remainingPercent)
-      if (usedPct === null && remainingPct === null) {
-        if (limit !== null && limit > 0) {
+      if (shared && usedPct === null && remainingPct === null) {
+        if (limit !== null && limit > 0 && amount !== null) usedPct = (amount / limit) * 100
+        else if (limit !== null && limit > 0) {
           if (used !== null) usedPct = (used / limit) * 100
           else if (remaining !== null) usedPct = ((limit - remaining) / limit) * 100
         } else if (used !== null && remaining !== null && used + remaining > 0) {
@@ -219,8 +226,8 @@
       }
       usedPct = clampPct(usedPct)
       remainingPct = clampPct(remainingPct)
-      if (remainingPct === null && usedPct !== null) remainingPct = clampPct(100 - usedPct)
-      if (usedPct === null && remainingPct !== null) usedPct = clampPct(100 - remainingPct)
+      if (shared && remainingPct === null && usedPct !== null) remainingPct = clampPct(100 - usedPct)
+      if (shared && usedPct === null && remainingPct !== null) usedPct = clampPct(100 - remainingPct)
       // Full-precision floats reach here when the gateway divides to build its own
     // label (one window arrived as `8.143366666666667 / 1200`). Round every
     // numeric token to two decimals; leave the rest of the string alone.
@@ -240,14 +247,20 @@
       }
       const bits = []
       if (main !== '') bits.push(main)
-      if (remainingPct !== null) bits.push('剩余 ' + pctText(remainingPct))
+      if (shared && remainingPct !== null) bits.push('剩余 ' + pctText(remainingPct))
       return {
         label: asText(entry.name) || asText(entry.label) || asText(entry.window) || '窗口',
         usedPct: usedPct,
         remainingPct: remainingPct,
         used: used,
         limit: limit,
+        amount: amount,
         remaining: remaining,
+        balance: balance,
+        // Whether this window has a scale: a wallet's balance has none, so it
+        // is shown as an amount and never as a percentage.
+        shared: shared,
+        count: asText(entry.count),
         value: bits.length === 0 ? '—' : bits.join(' · '),
         resetLine: resetLineOf(entry),
         holdsWhy: asText(entry.holdsWhy),
@@ -403,25 +416,34 @@
      * is admin-only, so a profile without an admin key gets nothing and the caption
      * falls back to the whole gateway.
      */
-    const groupsCache = { at: 0, loading: null, value: null }
+    // One cache per gateway: the groups are a gateway's own, and asking the
+    // host without a gateway id answered with the first gateway's groups —
+    // the wrong membership for every other gateway's models.
+    const groupsCache = new Map()
     const GROUPS_TTL = 5 * 60 * 1000
-    function loadRouteGroups() {
+    function loadRouteGroups(gatewayId) {
+      const key = asText(gatewayId)
+      let entry = groupsCache.get(key)
+      if (entry === undefined) {
+        entry = { at: 0, loading: null, value: null }
+        groupsCache.set(key, entry)
+      }
       const now = Date.now()
-      if (groupsCache.value !== null && now - groupsCache.at < GROUPS_TTL) return Promise.resolve(groupsCache.value)
-      if (groupsCache.loading !== null) return groupsCache.loading
-      groupsCache.loading = call('routeGroups', {})
+      if (entry.value !== null && now - entry.at < GROUPS_TTL) return Promise.resolve(entry.value)
+      if (entry.loading !== null) return entry.loading
+      entry.loading = call('routeGroups', key === '' ? {} : { gatewayId: key })
         .then(value => {
-          groupsCache.value = Array.isArray(asObject(value).groups) ? asArray(asObject(value).groups) : []
-          groupsCache.at = Date.now()
-          return groupsCache.value
+          entry.value = Array.isArray(asObject(value).groups) ? asArray(asObject(value).groups) : []
+          entry.at = Date.now()
+          return entry.value
         })
         .catch(() => {
-          groupsCache.value = []
-          groupsCache.at = Date.now()
+          entry.value = []
+          entry.at = Date.now()
           return []
         })
-        .then(list => { groupsCache.loading = null; return list })
-      return groupsCache.loading
+        .then(list => { entry.loading = null; return list })
+      return entry.loading
     }
     /**
      * The group that serves one model, found by the upstream that answered for it.
@@ -433,14 +455,28 @@
      */
     function groupForModel(groups, provider, modelId) {
       const id = asText(modelId)
-      const tail = id.slice(id.lastIndexOf('/') + 1)
-      const owner = asText(provider)
+      const tail = id.slice(id.lastIndexOf('/') + 1).toLowerCase()
+      const owner = asText(provider).toLowerCase()
+      // A group is named after the model it routes, slugged: the model
+      // "auto/deepseek-v4.1-flash" is the group "auto-deepseek-v4-1-flash".
+      // That is the one match that always holds. The catalogue's `owned_by`
+      // names whichever upstream answered last, and that upstream's own model
+      // id is often not the model's ("l-smallbearrr/deepseek-4.1-flash-1017"),
+      // so matching on the upstream alone found nothing — and the card then
+      // fell back to the whole gateway, answering with another model's quota.
+      const slug = id.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+      for (const raw of groups) {
+        const group = asObject(raw)
+        if (asText(group.id).toLowerCase() === slug) return group
+      }
+      // Otherwise: the group that lists the model's own upstream under the
+      // same model tail.
       for (const raw of groups) {
         const group = asObject(raw)
         for (const rawMember of asArray(group.members)) {
           const member = asObject(rawMember)
-          if (asText(member.model) !== tail) continue
-          if (owner !== '' && asText(member.provider) !== owner) continue
+          if (asText(member.model).toLowerCase() !== tail) continue
+          if (owner !== '' && asText(member.provider).toLowerCase() !== owner) continue
           return group
         }
       }
@@ -952,6 +988,12 @@
       '.dsh-magpie-tip-row { margin-top: 8px; }',
       '.dsh-magpie-tip-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; }',
       '.dsh-magpie-tip-state { color: var(--dsw-alias-label-secondary, rgba(255, 255, 255, 0.62)); }',
+      // The routing group's own state: how many of its upstreams can still
+      // answer for this model. It sits above the rows because it is the answer
+      // to "can I use this model at all", which the percentages below do not say.
+      '.dsh-magpie-tip-status { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary, rgba(255, 255, 255, 0.62)); }',
+      '.dsh-magpie-tip-status.is-low { color: var(--dsw-alias-state-error-primary, #f85149); }',
+      '.dsh-magpie-tip-status.is-ok { color: var(--dsw-alias-state-success-primary, #3fb950); }',
       '.dsh-magpie-tip-track { display: block; width: 100%; height: 4px; margin-top: 4px; border-radius: 999px; background: var(--dsw-alias-bg-layer-3, rgba(255, 255, 255, 0.10)); overflow: hidden; }',
       '.dsh-magpie-tip-track i { display: block; height: 100%; border-radius: 999px; background: var(--dsw-alias-state-success-primary, #3fb950); }',
       '.dsh-magpie-tip-track i.is-warn { background: var(--dsw-alias-state-warning-primary, #d29922); }',
@@ -2772,12 +2814,15 @@
        * and its `unit` is missing on windows that do carry one (commandcode's
        * Credits has none), so the name is read first and the unit only second.
        */
-      const DIMENSIONS = ['额度(token)', '积分', '金额', '请求次数', '限流窗口']
+      const DIMENSIONS = ['额度(token)', '额度(token·估算)', '积分', '金额', '请求次数', '限流窗口']
       function dimensionOf(rawWindow) {
         const name = asText(asObject(rawWindow).name)
         const unit = asText(asObject(rawWindow).unit).toLowerCase()
         const low = name.toLowerCase()
-        if (low.indexOf('token') >= 0) return '额度(token)'
+        // The gateway calls its token window an estimate ("tokens (est.)"):
+        // it reckons the tokens an account has spent today against a soft
+        // daily cap. It is not money left, and the row says so.
+        if (low.indexOf('token') >= 0) return low.indexOf('est') >= 0 ? '额度(token·估算)' : '额度(token)'
         if (/credit|积分|pool/.test(low) || unit === 'credits') return '积分'
         if (/usd|dollar|美元|[$]/.test(low) || unit === 'usd') return '金额'
         if (/request|chat|completion/.test(low) || unit === 'requests') return '请求次数'
@@ -2796,10 +2841,30 @@
        */
       function dimensionRows(windows) {
         const buckets = new Map()
+        const wallets = new Map()
         for (const entry of windows) {
-          const info = windowInfo(entry.rawWindow)
-          const remainingPct = asNum(info.remainingPct)
-          if (remainingPct === null) continue
+          const info = entry.rawWindow === null ? null : windowInfo(entry.rawWindow)
+          if (info === null || !info.shared || info.remainingPct === null) {
+            // No scale to weigh: a wallet's balance has none. It is reported on
+            // its own row instead of pulling a dimension down to nothing — that
+            // is how "there is money left" was read as "nothing left".
+            const balance = asText(entry.balance)
+            if (balance !== '' && !wallets.has(asText(entry.owner))) {
+              wallets.set(asText(entry.owner), { owner: entry.ownerName || entry.owner, balance: balance })
+            }
+            // A wallet reported as a window (the gateway's own balance rows)
+            // is money left too, and it belongs on the same row.
+            const money = info === null ? null : info.balance
+            if (money !== null && !wallets.has(asText(entry.owner))) {
+              const unit = asText(asObject(entry.rawWindow).unit)
+              wallets.set(asText(entry.owner), {
+                owner: entry.ownerName || entry.owner,
+                balance: fmtCount(money) + (unit === '' ? '' : ' ' + unit),
+              })
+            }
+            continue
+          }
+          const remainingPct = info.remainingPct
           const key = dimensionOf(entry.rawWindow)
           let bucket = buckets.get(key)
           if (bucket === undefined) {
@@ -2815,7 +2880,11 @@
           bucket.providers.add(asText(entry.owner))
         }
         const rows = []
-        for (const key of DIMENSIONS) {
+        // The canonical dimensions first, then any other the gateway named
+        // (the token estimate has a name of its own).
+        const keys = [...DIMENSIONS]
+        for (const key of buckets.keys()) if (!keys.includes(key)) keys.push(key)
+        for (const key of keys) {
           const bucket = buckets.get(key)
           if (bucket === undefined || bucket.weight <= 0) continue
           const left = Math.max(0, Math.min(100, bucket.weighted / bucket.weight))
@@ -2826,6 +2895,20 @@
             percent: 100 - left,
             state: '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · ' + bucket.used + ' 项用尽' : ''),
             title: key + ' · ' + bucket.count + ' 项 / ' + bucket.providers.size + ' 家上游 · 加权剩余 ' + shown + '%',
+          })
+        }
+        if (wallets.size > 0) {
+          const list = [...wallets.values()]
+          // The summary names what an allowance measures, not who owns it: the
+          // provider names belong to the per-upstream view, where they are the
+          // row labels. Here a wallet is just an amount.
+          const shown = list.slice(0, 2).map(wallet => wallet.balance).join(' · ')
+          rows.push({
+            name: '余额',
+            left: null,
+            percent: null,
+            state: shown + (list.length > 2 ? ' 等 ' + list.length + ' 项' : ''),
+            title: list.map(wallet => wallet.balance).join('\n'),
           })
         }
         return rows
@@ -2842,13 +2925,27 @@
        */
       function providerRows(windows, memberAccounts) {
         const buckets = new Map()
+        const wallets = new Map()
         for (const entry of windows) {
-          const info = windowInfo(entry.rawWindow)
-          const remainingPct = asNum(info.remainingPct)
-          if (remainingPct === null) continue
+          const info = entry.rawWindow === null ? null : windowInfo(entry.rawWindow)
+          if (info === null || !info.shared || info.remainingPct === null) {
+            // A wallet (or a refusal) has no scale to weigh: it is an amount,
+            // and it belongs in the list beside the percentages.
+            const balance = asText(entry.balance)
+            const error = asText(entry.error)
+            if (balance === '' && error === '') continue
+            const known = wallets.get(entry.owner)
+            if (known === undefined) wallets.set(entry.owner, { name: entry.ownerName || entry.owner, balance: balance, error: error })
+            else {
+              if (known.balance === '') known.balance = balance
+              if (known.error === '') known.error = error
+            }
+            continue
+          }
+          const remainingPct = info.remainingPct
           let bucket = buckets.get(entry.owner)
           if (bucket === undefined) {
-            bucket = { weight: 0, weighted: 0, used: 0, count: 0, name: entry.ownerName || entry.owner }
+            bucket = { weight: 0, weighted: 0, used: 0, count: 0, tightest: null, name: entry.ownerName || entry.owner }
             buckets.set(entry.owner, bucket)
           }
           const limit = asNum(info.limit)
@@ -2857,23 +2954,155 @@
           bucket.weighted += remainingPct * weight
           bucket.count += 1
           if (remainingPct <= 0) bucket.used += 1
+          if (bucket.tightest === null || remainingPct < bucket.tightest) bucket.tightest = remainingPct
+        }
+        // An upstream with only a wallet still belongs in the list: it is one of
+        // the group's members, and its money is the reader's money.
+        for (const [provider, wallet] of wallets) {
+          if (buckets.has(provider)) continue
+          buckets.set(provider, { weight: 0, weighted: 0, used: 0, count: 0, name: wallet.name, wallet: wallet })
         }
         const rows = []
         for (const [provider, bucket] of buckets) {
-          if (bucket.weight <= 0) continue
-          const left = Math.max(0, Math.min(100, bucket.weighted / bucket.weight))
-          const shown = Math.round(left * 10) / 10
           const accounts = memberAccounts.get(provider)
           const who = accounts !== null && accounts !== undefined && accounts > 0 ? accounts + ' 个账号' : ''
+          const wallet = bucket.wallet
+          if (bucket.weight <= 0) {
+            if (wallet === undefined) continue
+            const text = wallet.balance !== '' ? '余额 ' + wallet.balance : (wallet.error !== '' ? wallet.error : '无额度数据')
+            rows.push({
+              name: bucket.name,
+              left: null,
+              percent: null,
+              state: text + (who !== '' ? ' · ' + who : ''),
+              title: bucket.name + (who !== '' ? ' · ' + who : '') + ' · ' + text,
+            })
+            continue
+          }
+          const mean = Math.max(0, Math.min(100, bucket.weighted / bucket.weight))
+          const meanShown = Math.round(mean * 10) / 10
+          // The figure a reader needs is the tightest window: that is what
+          // gates the upstream, and it is what the console gates it on. A
+          // weighted mean can read as a healthy green bar while the account
+          // that pays for the requests is spent.
+          const tightest = bucket.tightest === null ? mean : bucket.tightest
+          const shown = Math.round(tightest * 10) / 10
+          const money = wallet !== undefined && wallet.balance !== '' ? ' · 余额 ' + wallet.balance : ''
           rows.push({
             name: bucket.name,
-            left: left,
-            percent: 100 - left,
-            state: '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · 用尽' : '') + (who !== '' ? ' · ' + who : ''),
-            title: bucket.name + ' · ' + bucket.count + ' 项' + (who !== '' ? ' / ' + who : '') + ' · 加权剩余 ' + shown + '%',
+            left: tightest,
+            percent: 100 - tightest,
+            state: '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · 用尽' : '') + (who !== '' ? ' · ' + who : '') + money,
+            title: bucket.name + ' · ' + bucket.count + ' 项' + (who !== '' ? ' / ' + who : '') + ' · 最紧窗口剩余 ' + shown + '%（加权 ' + meanShown + '%）' + (money === '' ? '' : money),
           })
         }
-        return rows.sort((a, b) => a.left - b.left)
+        return rows.sort((a, b) => (a.left === null ? 999 : a.left) - (b.left === null ? 999 : b.left))
+      }
+
+      /**
+       * What the group's own upstreams can still do.
+       *
+       * A routing group is a set of upstreams that answer for one model, so the
+       * question the reader has is not "how much is left in the gateway" but
+       * "can any of them still serve this model". Each member is counted from
+       * the allowance data: one whose account the gateway could not read
+       * (余额不足, 额度用尽, 401) cannot serve it, one whose windows are all
+       * used up cannot either, and one that still has a window left or a
+       * balance can.
+       */
+      function groupStatus(group, inGroup, memberAccounts, modelId) {
+        const id = asText(modelId)
+        const tail = id.slice(id.lastIndexOf('/') + 1).toLowerCase()
+        const rows = []
+        const seenProviders = new Set()
+        for (const rawMember of asArray(asObject(group).members)) {
+          const member = asObject(rawMember)
+          const provider = asText(member.provider)
+          if (provider === '') continue
+          // One upstream can answer for several models in the same group (raccoon
+          // holds two here). It is still one upstream: counting each member entry
+          // reported 14 upstreams out of 13 and doubled a usable one.
+          if (seenProviders.has(provider)) continue
+          seenProviders.add(provider)
+          const own = inGroup.filter(entry => entry.owner === provider)
+          // One upstream can hold several accounts, and each account is judged
+          // on its own: an upstream with one spent account and one usable one
+          // can still answer.
+          const accounts = new Map()
+          for (const entry of own) {
+            // One account per user; a card without a user is one account of
+            // that upstream, so all of its windows belong together. Splitting
+            // them made a spent window look like a spare one.
+            const key = asText(entry.user)
+            if (!accounts.has(key)) accounts.set(key, { windows: [], balance: '', error: '' })
+            const account = accounts.get(key)
+            if (asText(entry.balance) !== '') account.balance = asText(entry.balance)
+            if (asText(entry.error) !== '') account.error = asText(entry.error)
+            if (entry.rawWindow === null) continue
+            const info = windowInfo(entry.rawWindow)
+            // A window names the models it covers; one that covers other
+            // models says nothing about this one.
+            if (!windowCoversModel(entry.rawWindow, id, tail)) continue
+            account.windows.push(info)
+          }
+          let usable = 0
+          let spent = 0
+          let failed = 0
+          let money = 0
+          let error = ''
+          for (const account of accounts.values()) {
+            if (account.error !== '') {
+              failed += 1
+              if (error === '') error = account.error
+              continue
+            }
+            const left = account.windows.filter(info => info.shared && info.remainingPct !== null && info.remainingPct > 0)
+            const gone = account.windows.filter(info => info.shared && info.remainingPct !== null && info.remainingPct <= 0)
+            if (account.balance !== '') money += 1
+            // The tightest window is the one that gates an account, exactly as
+            // the console gates it: an upstream whose 7-day window is spent
+            // cannot answer for the model until that window renews, however
+            // much of its monthly allowance is left.
+            if (gone.length > 0) spent += 1
+            else if (left.length > 0 || account.balance !== '') usable += 1
+          }
+          const state = usable > 0 || money > 0 ? '可用' : failed > 0 || spent > 0 ? '用尽' : '无数据'
+          rows.push({
+            provider: provider,
+            name: asText(member.name) || provider,
+            accounts: memberAccounts.has(provider) ? memberAccounts.get(provider) : null,
+            ready: member.ready !== false,
+            state: state,
+            usable: usable,
+            spent: spent,
+            failed: failed,
+            balance: own.length === 0 ? '' : [...accounts.values()].map(account => account.balance).filter(text => text !== '').join(' · '),
+            error: error,
+          })
+        }
+        return {
+          rows: rows,
+          total: rows.length,
+          usable: rows.filter(row => row.state === '可用').length,
+          spent: rows.filter(row => row.state === '用尽').length,
+          unknown: rows.filter(row => row.state === '无数据').length,
+        }
+      }
+
+      /**
+       * Whether a window covers the model in question.
+       *
+       * The gateway names the models a window is for (`forModels`); a window
+       * that covers other models says nothing about this one, and counting it
+       * would call an upstream spent over another model's window.
+       */
+      function windowCoversModel(rawWindow, modelId, tail) {
+        const list = asArray(asObject(rawWindow).forModels).map(text => asText(text).toLowerCase())
+        if (list.length === 0) return true
+        // Without a model to judge by, every window is taken as covering it.
+        if (asText(modelId) === '') return true
+        const id = asText(modelId).toLowerCase()
+        return list.some(name => name === id || name === tail || (name === 'auto' && id.indexOf('auto/') === 0))
       }
 
       const tipWindows = (source, want, options) => {
@@ -2887,7 +3116,31 @@
           const cardOwner = asText(card.provider) || asText(card.name)
           const cardName = asText(card.name) || cardOwner
           for (const rawAccount of accountsOf(card)) {
-            for (const rawWindow of asArray(asObject(rawAccount).windows)) windows.push({ rawWindow: rawWindow, owner: cardOwner, ownerName: cardName })
+            const account = asObject(rawAccount)
+            const list = asArray(account.windows)
+            for (const rawWindow of list) {
+              windows.push({
+                rawWindow: rawWindow,
+                owner: cardOwner,
+                ownerName: cardName,
+                user: asText(account.user),
+                error: asText(account.error),
+                balance: asText(account.balance),
+              })
+            }
+            // An account that has a wallet but no window is an allowance too:
+            // the console draws it as one line of its own, and dropping it here
+            // is how "there is money left" turned into "nothing left".
+            if (list.length === 0 && (asText(account.balance) !== '' || asText(account.error) !== '')) {
+              windows.push({
+                rawWindow: null,
+                owner: cardOwner,
+                ownerName: cardName,
+                user: asText(account.user),
+                error: asText(account.error),
+                balance: asText(account.balance),
+              })
+            }
           }
         }
         for (const rawLimit of asArray(source0.limits)) windows.push({ rawWindow: rawLimit, owner: '', ownerName: '' })
@@ -2897,18 +3150,23 @@
         const group = asObject(asObject(options).group)
         const groupView = asText(asObject(options).view) === 'provider' ? 'provider' : 'whole'
         const memberProviders = new Set(asArray(group.members).map(rawMember => asText(asObject(rawMember).provider)).filter(id => id !== ''))
+        const memberAccounts = new Map()
+        for (const rawMember of asArray(group.members)) {
+          const member = asObject(rawMember)
+          const id = asText(member.provider)
+          if (id !== '' && !memberAccounts.has(id)) memberAccounts.set(id, asNum(member.accounts))
+        }
         const inGroup = memberProviders.size >= 2 ? windows.filter(entry => memberProviders.has(entry.owner)) : []
-        if (inGroup.length > 0) {
+        // A routing group is this model's own scope, even when the gateway
+        // holds no allowance for it yet. Falling back to the whole gateway
+        // answers with another model's quota — which is how a model with no
+        // allowance left was shown a full 额度(token).
+        if (memberProviders.size >= 2) {
+          const status = groupStatus(group, inGroup, memberAccounts, asText(asObject(options).modelId))
           if (groupView === 'provider') {
-            const memberAccounts = new Map()
-            for (const rawMember of asArray(group.members)) {
-              const member = asObject(rawMember)
-              const id = asText(member.provider)
-              if (id !== '' && !memberAccounts.has(id)) memberAccounts.set(id, asNum(member.accounts))
-            }
-            return { rows: providerRows(inGroup, memberAccounts), scoped: true, label: asText(group.name), summary: false }
+            return { rows: providerRows(inGroup, memberAccounts), scoped: true, label: asText(group.name), summary: false, status: status }
           }
-          return { rows: dimensionRows(inGroup), scoped: false, label: '', summary: true }
+          return { rows: dimensionRows(inGroup), scoped: false, label: '', summary: true, status: status }
         }
         const mine = asText(want) === '' ? [] : windows.filter(entry => entry.owner === asText(want))
         const scoped = mine.length > 0
@@ -2955,6 +3213,18 @@
         }
         return { rows: rows.sort((left, right) => left.left - right.left).slice(0, 4), scoped: scoped, label: scopeName }
       }
+      // A test seam: the card's pure parts, so they can be driven without a
+      // browser. The card itself is drawn on document.body, which no headless
+      // run has — the numbers it shows do not need one.
+      if (typeof window !== 'undefined' && window !== null) {
+        window.__dshMagpieQuota = {
+          tipWindows: tipWindows,
+          groupForModel: groupForModel,
+          dimensionRows: dimensionRows,
+          providerRows: providerRows,
+          windowInfo: windowInfo,
+        }
+      }
       /**
        * Whether the composer's own picker is open around this label.
        *
@@ -3000,17 +3270,27 @@
         return { total: total, input: input, output: output, cache: cache, cost: cost, calls: calls }
       }
 
-      const placeTip = event => {
+      // The card is drawn after the routing groups arrive: a group model
+      // whose membership is not known yet would answer with the whole
+      // gateway's allowances — another model's quota. The run counter keeps
+      // the newest hover and drops the ones that were overtaken.
+      let tipRun = 0
+      const placeTip = async event => {
+        const run = ++tipRun
         for (const stale of document.querySelectorAll(tipSelector)) stale.remove()
         if (title === '' || pickerOpen(event.currentTarget)) return
-        const box = event.currentTarget.getBoundingClientRect()
+        // Kept for later: the node may be replaced by a re-render while the
+        // routing groups are on their way.
+        const target = event.currentTarget
+        const box = target.getBoundingClientRect()
         // Which windows this card may show is settled before anything is drawn: the
         // model's own upstream when the gateway holds a card for it, the whole
         // gateway otherwise (see tipWindows).
-        if (groupsCache.value === null) void loadRouteGroups()
-        const groupDoc = groupForModel(groupsCache.value || [], upstream, modelId)
+        const groups = await loadRouteGroups(gateway === null ? '' : gateway.id)
+        if (run !== tipRun) return
+        const groupDoc = groupForModel(groups, upstream, modelId)
         const groupView = asText(status.groupQuotaView) === 'provider' ? 'provider' : 'whole'
-        const scope = tipWindows(quota, upstream, { group: groupDoc, view: groupView })
+        const scope = tipWindows(quota, upstream, { group: groupDoc, view: groupView, modelId: modelId })
         const scopedName = scope.label
         const card = document.createElement('div')
         card.className = 'dsh-magpie-tip is-portal'
@@ -3037,6 +3317,30 @@
         }
         if (pills.children.length > 0) head.append(pills)
         card.append(head)
+        // A routing group: how many of its upstreams can still answer for this
+        // model. The rows below are allowances; this is whether the model can
+        // be served at all — "剩余 100%" on its own never said that.
+        // Named apart from the host's `status` on purpose: this function is
+        // async now (it waits for the routing groups), and a `const` declared
+        // later in the same block would still be in its temporal dead zone
+        // when the continuation runs — "Cannot access 'status' before
+        // initialization", and no card at all.
+        const groupState = asObject(scope.status)
+        const statusTotal = asNum(groupState.total)
+        if (statusTotal !== null && statusTotal > 0) {
+          const line = document.createElement('div')
+          const usable = asNum(groupState.usable) || 0
+          const spent = asNum(groupState.spent) || 0
+          const unknown = asNum(groupState.unknown) || 0
+          line.className = 'dsh-magpie-tip-status' + (usable > 0 ? ' is-ok' : ' is-low')
+          const bits = [statusTotal + ' 家上游']
+          if (usable > 0) bits.push('可用 ' + usable)
+          if (spent > 0) bits.push('用尽 ' + spent)
+          if (unknown > 0) bits.push('无数据 ' + unknown)
+          line.textContent = bits.join(' · ')
+          line.title = '这个模型的路由组成员里，还有几家上游能接单'
+          card.append(line)
+        }
         // rows: a window's name and state, then its bar — the reference's layout
         for (const window of scope.rows) {
           const row = document.createElement('div')
@@ -3049,13 +3353,19 @@
           state.className = 'dsh-magpie-tip-state'
           state.textContent = window.state
           line.append(label, state)
-          const track = document.createElement('span')
-          track.className = 'dsh-magpie-tip-track'
-          const fill = document.createElement('i')
-          fill.className = window.left > 30 ? 'is-ok' : window.left > 10 ? 'is-warn' : 'is-low'
-          fill.style.width = window.percent.toFixed(1) + '%'
-          track.append(fill)
-          row.append(line, track)
+          // A wallet has no scale: there is nothing to fill a bar with, and a
+          // bar at 0% would read as "nothing left" when the money is there.
+          if (window.left !== null && window.left !== undefined) {
+            const track = document.createElement('span')
+            track.className = 'dsh-magpie-tip-track'
+            const fill = document.createElement('i')
+            fill.className = window.left > 30 ? 'is-ok' : window.left > 10 ? 'is-warn' : 'is-low'
+            fill.style.width = window.percent.toFixed(1) + '%'
+            track.append(fill)
+            row.append(line, track)
+          } else {
+            row.append(line)
+          }
           // The dimension rows carry their detail (window count, upstream count,
           // exact weighted mean) on the native title, where it costs no space.
           if (asText(window.title) !== '') row.title = asText(window.title)
@@ -3127,8 +3437,20 @@
         const top = Math.max(EDGE, Math.min(window.innerHeight - height - EDGE, rawTop))
         card.style.left = Math.round(left) + 'px'
         card.style.top = Math.round(top) + 'px'
+        // The pointer may have left while the routing groups were on their
+        // way (and a re-render may have replaced the node it came from): a
+        // card nobody is pointing at is worse than no card.
+        const stillWanted = typeof target.matches === 'function'
+          ? target.matches(':hover') || document.activeElement === target || target.contains(document.activeElement)
+          : true
+        if (!stillWanted || target.isConnected === false) card.remove()
       }
       const dropTip = () => {
+        // The run counter is deliberately NOT bumped here: the pointer leaving
+        // is not a reason to cancel a card that is already on its way — the
+        // card checks the pointer itself once it is drawn. Bumping it here
+        // killed every card whose drawing was still waiting for the routing
+        // groups (a blur from a re-render was enough).
         for (const card of document.querySelectorAll(tipSelector)) card.remove()
       }
       return h(

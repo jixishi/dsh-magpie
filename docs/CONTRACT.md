@@ -59,6 +59,7 @@ displayName           = "Magpie-" + name
 | `setOrder` | `{ gatewayId, order: string[] }` | 完整快照 |
 | `resetOrder` | `{ gatewayId }` | 完整快照 |
 | `quota` | — | `{ gateways: GatewayQuota[] }` |
+| `routeGroups` | `{ gatewayId? }` | `{ groups: [{ id, name, members: [{ provider, model, name, accounts, ready }] }] }` |
 | `probe` | `{ baseUrl?, apiKey? }` | `{ models, modelError, quota, mcpServers, mcpError, checkedAt }` |
 | `mcpList` | `{ gatewayId }` | `{ servers, rows, lastError }` |
 | `mcpSync` | `{ gatewayId }` | `{ added, skipped, replaced, servers, restartRequired }` |
@@ -124,6 +125,9 @@ displayName           = "Magpie-" + name
       "fetchedAt": 1794386708001,
       "lastError": "",
       "cardsHidden": false,
+      // 从哪儿读到的额度清单：'console' = 管理端 /api/usage/quotas（更全，
+      // 含只有余额没有窗口的上游）；'key' = 密钥域 /v1/magpie/quotas（更窄）。
+      "allowanceSource": "console",
       "usage": {
         "today": { "calls": 720, "cost": 0.0067, "credits": 0.46 },
         "7d":    { "calls": 720, "cost": 0.0067, "credits": 0.46 },
@@ -145,10 +149,19 @@ displayName           = "Magpie-" + name
             {
               "user": "a@b.c (Google)",
               "plan": "Kiro Free",
+              // 钱包型账号：有钱，但没有窗口，也没有百分比刻度。
+              "balance": "$5001.80",
+              // 网关读到的错误（余额不足 / 额度用尽 / 401），空串表示没有。
+              "error": "",
               "windows": [
                 { "name": "积分",
                   "used": 0, "limit": 100, "remaining": 100,
                   "remainingPercent": 100, "usedPercent": 0,
+                  // 这个窗口有没有刻度。false = 只有金额或只有网关原话，
+                  // 没有百分比，也没有进度条。
+                  "hasShare": true,
+                  // 绝对用量与上限（网关的 used 是百分比，这两个才是数）。
+                  "amount": 0, "count": "0 / 100",
                   "display": "100 / 100",
                   "unit": "credits",
                   "resetsAt": "2026-12-01T00:00:00Z",
@@ -165,6 +178,33 @@ displayName           = "Magpie-" + name
   ]
 }
 ```
+
+### 额度窗口的口径（网关的原话，别猜）
+
+网关的窗口字段是这么用的，和它自己的控制台一致：
+
+| 字段 | 含义 |
+|---|---|
+| `used` | **已经用掉的百分比**（不是绝对值） |
+| `amount` | 绝对用量；`limit` 是绝对上限，两者相除才是比例 |
+| `remaining` | 剩余的**百分比** |
+| `balance` | 钱包还剩多少钱/积分：没有刻度，不能算百分比 |
+| `text` / `used == null` | 网关只说了原话，没有刻度 |
+| `forModels` | 这个窗口管哪些模型 |
+
+宿主把每个窗口归一化成 `usedPercent` / `remainingPercent`（没有刻度时**不写这两个字段**，
+只写 `hasShare: false`）与 `count`（`amount / limit` 的绝对写法）。
+把 `used` 当绝对值除以 `limit`，会把「已用 1.15833% 的 1 亿 token 窗口」算成剩余 100%。
+
+### 额度清单的来源
+
+| 来源 | 范围 |
+|---|---|
+| `/v1/magpie/quotas`（密钥域） | 密钥能看到的上游订阅卡；不含只有余额没有窗口的钱包 |
+| `/api/usage/quotas`（管理端） | 控制台自己的清单：更全，含钱包余额与读取失败的原因 |
+
+配了管理密钥时宿主读管理端（更全），并在 `allowanceSource` 里说明来源；
+没有管理密钥时退回密钥域，来源记为 `key`。
 
 ### 为什么 `cards` 是三级结构
 

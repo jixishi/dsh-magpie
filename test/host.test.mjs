@@ -61,6 +61,28 @@ const QUOTA_CARDS = [
   },
 ]
 
+/**
+ * The console's own allowance list, in the gateway's own wording.
+ *
+ * Two things the key's list cannot say: a provider with a wallet and no
+ * window at all (L·smallbearrr's $5001.80), and a window whose `used` is the
+ * share already used (1.15833% of a 100,000,000-token window).
+ */
+const CONSOLE_CARDS = [
+  {
+    provider: 'l-smallbearrr', name: 'L·smallbearrr', icon: '', windows: [],
+    balance: '$5001.80', readAt: '2026-12-11T15:49:27.059163957+08:00',
+  },
+  {
+    provider: 'workbuddy-ai', name: 'WorkBuddy AI', plan: 'Free plan', user: 'jixieshibe6@gmail.com',
+    windows: [
+      { name: 'Credits', used: 100, display: '100 / 100', amount: 100, limit: 100, unit: 'credits' },
+      { name: 'deepseek-v4.1-flash tokens (est.)', used: 1.15833, display: '1.2M / ~100M', amount: 1158330, limit: 100000000 },
+    ],
+    readAt: '2026-12-11T15:44:44.741548318+08:00',
+  },
+]
+
 function startGateway() {
   const state = { calls: 0, lastAuth: '' }
   const server = createServer(async (req, res) => {
@@ -70,6 +92,17 @@ function startGateway() {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' })
       res.end(JSON.stringify(body))
+    }
+    // The console's sign-in: the same exchange a browser makes, answered with
+    // the session cookie every API route reads.
+    if (url.pathname === '/' && url.searchParams.get('k') === 'admin-key') {
+      res.writeHead(303, { 'set-cookie': 'magpie_session=admin-key; Path=/' })
+      res.end()
+      return
+    }
+    if (url.pathname.endsWith('/api/usage/quotas')) {
+      send(200, CONSOLE_CARDS)
+      return
     }
     if (url.pathname.endsWith('/models')) {
       send(200, { object: 'list', data: MODELS })
@@ -147,7 +180,7 @@ async function boot(home, config = {}) {
   process.env.DSH_HOME = home
   process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'desktop')
 
-  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings(), credentials: createCredentialStore() }
+  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings(), credentials: createCredentialStore(), dshGo: { panels: new Map(), strips: new Map() } }
   const noop = () => {}
   const { apply } = await import(`../lib/index.js?host=${Math.random()}`)
 
@@ -164,11 +197,20 @@ async function boot(home, config = {}) {
     emit: noop,
     effect: fn => { const c = fn(); return typeof c === 'function' ? c : noop },
     inject: (names, fn) => {
+      const hub = captured.dshGo
+      const services = {
+        webServer: { register: spec => captured.routes.set(spec.path, spec) },
+        dshGo: {
+          panel: (id, spec) => { hub.panels.set(id, spec) },
+          strip: (id, dataFn) => { hub.strips.set(id, dataFn) },
+        },
+      }
       const child = {
-        get: name => (name === 'webServer' ? { register: spec => captured.routes.set(spec.path, spec) } : undefined),
+        get: name => services[name],
+        dshGo: services.dshGo,
         effect: inner => { const c = inner(); return typeof c === 'function' ? c : noop },
       }
-      if (Array.isArray(names) && names.includes('webServer')) fn(child)
+      if (Array.isArray(names) && names.some(name => name === 'webServer' || name === 'dshGo')) fn(child)
     },
     llm: {
       registerAdapter: (ids, instance) => { captured.providers = ids; return noop },
@@ -220,6 +262,12 @@ const home = await makeHome({
   gateways: [
     { id: 'gw-1', name: 'Starss', baseUrl, apiKey: 'test-key', adminUrl: consoleUrl, enabled: true },
     { id: 'gw-2', name: 'Off', baseUrl, apiKey: 'other-key', adminUrl: '', enabled: false },
+    // A gateway with an admin key: its cards come from the console's own
+    // allowance list, which is the wider one.
+    {
+      id: 'gw-3', name: 'Console', baseUrl, apiKey: 'console-key',
+      adminKey: 'admin-key', adminBaseUrl: `http://127.0.0.1:${gateway.port}`, enabled: true,
+    },
   ],
   gatewayState: {},
   refreshSeconds: 300,
@@ -228,7 +276,7 @@ const home = await makeHome({
 const plugin = await boot(home)
 
 await check('只有启用的网吧写成 llm-pi-ai 路由', () => {
-  assert.deepEqual(Object.keys(plugin.settings.value.providers), ['dsh-magpie-gw-1'])
+  assert.deepEqual(Object.keys(plugin.settings.value.providers), ['dsh-magpie-gw-1', 'dsh-magpie-gw-3'])
   return Object.keys(plugin.settings.value.providers).join(', ')
 })
 
@@ -275,7 +323,7 @@ await check('网关密钥写进凭据存储，路由只引用引用名', () => {
 
 await check('status 给出两个网关，且不回显密钥', async () => {
   const status = await callOp(plugin, 'status')
-  assert.equal(status.gateways.length, 2)
+  assert.equal(status.gateways.length, 3)
   for (const row of status.gateways) {
     assert.equal(row.apiKey, undefined, 'status 回显了密钥')
     assert.equal(typeof row.keyConfigured, 'boolean')
@@ -359,6 +407,39 @@ await check('quota 按网关返回，卡片按供应商分组且账号合并', a
   return `${row.cards.length} 张卡，kiro ${kiro.accountCount} 个账号`
 })
 
+await check('窗口的已用百分比按网关口径换算（used 是百分比，不是绝对值）', async () => {
+  const value = await callOp(plugin, 'quota')
+  const row = value.gateways.find(g => g.id === 'gw-3')
+  const card = row.cards.find(c => c.provider === 'workbuddy-ai')
+  assert.ok(card, '控制台的卡片没有进来')
+  const token = card.accounts[0].windows.find(w => w.name.includes('tokens'))
+  assert.ok(token, '没有 token 窗口')
+  assert.equal(token.hasShare, true, 'token 窗口没有被认成有刻度')
+  // 1,158,330 of 100,000,000 tokens: 1.15833% used, so 98.84% left.
+  assert.ok(Math.abs(token.remainingPercent - 98.84167) < 0.01, `剩余 ${token.remainingPercent}%`)
+  assert.equal(token.count, '1,158,330 / 100,000,000')
+  return `剩余 ${token.remainingPercent}% · ${token.count}`
+})
+
+await check('只有余额没有窗口的账号保留余额，不被当成用尽', async () => {
+  const value = await callOp(plugin, 'quota')
+  const row = value.gateways.find(g => g.id === 'gw-3')
+  const card = row.cards.find(c => c.provider === 'l-smallbearrr')
+  assert.ok(card, '控制台里只有余额的卡片没有进来')
+  assert.equal(card.accounts[0].balance, '$5001.80')
+  assert.equal(card.accounts[0].windows.length, 0)
+  assert.equal(row.allowanceSource, 'console', '没有用上控制台自己的额度清单')
+  return '$5001.80 · 来源 console'
+})
+
+await check('没有管理密钥时退回密钥自己的额度清单', async () => {
+  const value = await callOp(plugin, 'quota')
+  const row = value.gateways.find(g => g.id === 'gw-1')
+  assert.equal(row.allowanceSource, 'key')
+  assert.equal(row.cards.length, 2, `卡片应只有 2 家供应商，实际 ${row.cards.length}`)
+  return 'key'
+})
+
 await check('额度卡不会被误当成「窗口」一屏铺开', async () => {
   const value = await callOp(plugin, 'quota')
   const row = value.gateways.find(g => g.id === 'gw-1')
@@ -366,6 +447,34 @@ await check('额度卡不会被误当成「窗口」一屏铺开', async () => {
   assert.ok(names.every(n => n !== '窗口'), '卡片名仍然是「窗口」')
   assert.ok(names.includes('Kiro'))
   return names.join(', ')
+})
+
+await check('dsh-go 原生状态条与额度面板注册并推送真实数据', () => {
+  const hub = plugin.dshGo
+  assert.ok(hub.panels.has('quota'), '没有注册额度面板 quota')
+  assert.ok(hub.strips.has('summary'), '没有注册状态条 summary')
+  const view = hub.panels.get('quota').view({ sessionId: 's1' }, { protocol: 1, locale: 'zh' })
+  assert.equal(view.type, 'stack')
+  const encoded = JSON.stringify(view)
+  assert.ok(encoded.includes('"$":"data.rows"'), '表格没有绑定 data.rows')
+  assert.ok(encoded.includes('"$":"data.status"'), '状态行没有绑定 data.status')
+  let panel = null
+  const stopPanel = hub.panels.get('quota').data({ sessionId: 's1' }, value => { panel = value }, { protocol: 1, locale: 'zh' })
+  let strip = null
+  const stopStrip = hub.strips.get('summary')({}, value => { strip = value }, { protocol: 1, locale: 'zh' })
+  assert.ok(panel, '面板订阅没有收到数据')
+  assert.ok(strip && typeof strip.text === 'string', '状态条没有收到文字')
+  assert.ok(Array.from(strip.text).length <= 24, '状态条超过 24 字：' + strip.text)
+  assert.equal(strip.icon, 'wallet')
+  assert.ok(panel.rows.length >= 2, '面板没有上游行：' + panel.rows.length)
+  assert.ok(panel.rows.every(row => Array.isArray(row) && row.length === 4), '面板行不是四列')
+  const names = panel.rows.map(row => row[1])
+  assert.ok(names.includes('Kiro'), '面板缺少 Kiro：' + names.join(','))
+  assert.ok(names.includes('L·smallbearrr'), '面板缺少余额上游 L·smallbearrr：' + names.join(','))
+  assert.match(panel.cost, /^\$0\.0[12]$/, '今日花费不是两家网关之和：' + panel.cost)
+  stopPanel()
+  stopStrip()
+  return strip.text + ' / ' + panel.rows.length + ' 行'
 })
 
 await check('MCP 列表按网关读取', async () => {
@@ -399,7 +508,7 @@ await check('MCP 同步写入 mcp-client 行，不覆盖别人的行', async () 
 
 await check('saveGateway 增删改与启用开关都在真实回执里', async () => {
   let status = await callOp(plugin, 'saveGateway', { name: 'Second', baseUrl, apiKey: 'k2', enabled: true })
-  assert.equal(status.gateways.length, 3)
+  assert.equal(status.gateways.length, 4)
   const created = status.gateways.find(g => g.name === 'Second')
   assert.ok(created, '新增的网关没出现')
   assert.equal(created.enabled, true)
@@ -409,7 +518,7 @@ await check('saveGateway 增删改与启用开关都在真实回执里', async (
   assert.equal(status.gateways.find(g => g.id === created.id).enabled, false)
 
   status = await callOp(plugin, 'removeGateway', { id: created.id })
-  assert.equal(status.gateways.length, 2)
+  assert.equal(status.gateways.length, 3)
   return `新建 ${created.id} 后已移除`
 })
 
