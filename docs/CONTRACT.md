@@ -62,7 +62,7 @@ displayName           = "Magpie-" + name
 | `setOrder` | `{ gatewayId, order: string[] }`（兼容旧字段 `ids`） | 完整快照 |
 | `resetOrder` | `{ gatewayId }` | 完整快照 |
 | `quota` | `{ force?: boolean }`（默认 15 秒 TTL 缓存，`force: true` 强制重读） | `{ gateways: GatewayQuota[] }` |
-| `routeGroups` | `{ gatewayId? }` | `{ groups: [{ id, name, members: [{ provider, model, name, accounts, ready }] }] }` |
+| `routeGroups` | `{ gatewayId? }` | `{ groups: [{ id, name, members: [{ provider, model, name, accounts, ready, providerOff }] }] }`（`providerOff: true` 表示网关侧已停用该上游） |
 | `usage` | `{ gatewayId, period? }` | 网关用量摘要与请求列表（透传网关数据） |
 | `probe` | `{ gatewayId?, baseUrl?, apiKey?, adminKey?, adminBaseUrl? }` | `{ models, modelError, quota: { key, lastError, alerts, allowanceSource }, mcpServers, mcpError, checkedAt }` |
 | `mcpList` | `{ gatewayId }` | `{ gatewayId, servers, hub, rows, lastError }` |

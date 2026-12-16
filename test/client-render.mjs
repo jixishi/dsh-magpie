@@ -712,6 +712,102 @@ check('没有路由组时退回整网关汇总（与路由组口径不同）', (
   return names.join(' / ')
 })
 
+/**
+ * The live routing group auto-deepseek-v4-1-flash-1017, whose first member
+ * happens to carry the same provider/model pair as the direct model
+ * l-smallbearrr/deepseek-v4.1-flash-1017. Matching the group on membership
+ * alone claimed the direct model as a three-upstream routing group.
+ */
+const DIRECT_GROUP = {
+  id: 'auto-deepseek-v4-1-flash-1017',
+  name: 'DeepSeek V4.1 Flash 1017',
+  members: [
+    { provider: 'l-smallbearrr', model: 'deepseek-v4.1-flash-1017', name: 'L·smallbearrr', accounts: 1, ready: true },
+    { provider: 'l-metainsight', model: 'deepseek-v4.1-flash-1017', name: 'L·metainsight', accounts: 1, ready: true },
+    { provider: 'codearts', model: 'deepseek-v4.1-flash-1017', name: 'CodeArts', accounts: 1, ready: true },
+  ],
+}
+
+check('直连单供应商模型不被同名路由组认领', () => {
+  // The host's authoritative flag: routingGroup === false is a direct model,
+  // even when a group lists the same provider/model pair as a member.
+  const flagged = seam.groupForModel([DIRECT_GROUP], 'l-smallbearrr', 'l-smallbearrr/deepseek-v4.1-flash-1017', false)
+  assert.equal(flagged, null, 'routingGroup:false 的直连模型被认成了路由组：' + String(flagged && flagged.id))
+  // Without the flag (older host), the id prefix equals the owner: still direct.
+  const prefix = seam.groupForModel([DIRECT_GROUP], 'l-smallbearrr', 'l-smallbearrr/deepseek-v4.1-flash-1017')
+  assert.equal(prefix, null, '直连前缀模型被认成了路由组：' + String(prefix && prefix.id))
+  // The group model itself is still claimed, by slug and by the host flag.
+  const group = seam.groupForModel([DIRECT_GROUP], 'l-smallbearrr', 'auto/deepseek-v4.1-flash-1017', true)
+  assert.ok(group, '路由组模型没有认领到组')
+  assert.equal(group.id, 'auto-deepseek-v4-1-flash-1017')
+  return '直连 null / 路由组 ' + group.id
+})
+
+check('直连单上游额度卡片只显示余额，不出现三上游和积分', () => {
+  const scope = seam.tipWindows(CARD_QUOTA, 'l-smallbearrr', {
+    group: null,
+    view: 'whole',
+    modelId: 'l-smallbearrr/deepseek-v4.1-flash-1017',
+  })
+  assert.equal(scope.scoped, true, '直连模型没有限定到自己的上游')
+  assert.equal(scope.label, 'L·smallbearrr', '卡片范围名称不是该上游：' + scope.label)
+  assert.equal(scope.status, undefined, '直连模型不该带路由组上游状态：' + JSON.stringify(scope.status))
+  const names = scope.rows.map(row => row.name)
+  assert.deepEqual(names, ['余额'], '直连卡片行应为仅余额：' + names.join(','))
+  const money = scope.rows[0]
+  assert.match(money.state, /5001\.80/, '余额行没有金额：' + money.state)
+  assert.equal(money.left, null, '余额行不该有百分比条')
+  assert.ok(!names.includes('积分'), '直连卡片出现了积分维度：' + names.join(','))
+  assert.ok(!/暂无额度数据|No allowance data/.test(money.state), '余额行被渲染成暂无额度数据：' + money.state)
+  return scope.label + ' / ' + money.name + ' ' + money.state
+})
+
+check('进度条宽度与“剩余 X%”一致（percent 是剩余不是已用）', () => {
+  const whole = seam.tipWindows(CARD_QUOTA, '', { group: CARD_GROUP, view: 'whole' })
+  const provider = seam.tipWindows(CARD_QUOTA, '', { group: CARD_GROUP, view: 'provider' })
+  const rows = [...whole.rows, ...provider.rows].filter(row => row.left !== null)
+  assert.ok(rows.length >= 2, '没有带进度条的行')
+  for (const row of rows) {
+    assert.equal(row.percent, row.left, row.name + ' 的 percent 不是剩余：' + row.percent + ' vs ' + row.left)
+    const shown = Math.round(row.left * 10) / 10
+    const text = Number.isInteger(shown) ? shown : shown.toFixed(1)
+    assert.ok(
+      row.state.includes('剩余 ' + text + '%') || row.state.includes(text + '% left'),
+      row.name + ' 状态与 left 不一致：' + row.state + ' / ' + row.left,
+    )
+  }
+  return rows.map(row => row.name + ' ' + row.percent.toFixed(1) + '%').join(' / ')
+})
+
+check('路由组只统计启用的上游，停用上游的额度不混入', () => {
+  const group = {
+    ...CARD_GROUP,
+    members: [
+      ...CARD_GROUP.members,
+      { provider: 'deepseek', model: 'deepseek-flash', name: 'DeepSeek', accounts: 0, ready: false, providerOff: true },
+      { provider: 'off-noflag', model: 'deepseek-v4.1-flash', name: 'Off old', accounts: 0, ready: false },
+      { provider: 'enabled-flag', model: 'deepseek-v4.1-flash', name: 'Enabled', accounts: 1, ready: true, providerOff: false },
+    ],
+  }
+  const quota = {
+    cards: [
+      ...CARD_QUOTA.cards,
+      { provider: 'deepseek', name: 'DeepSeek', accounts: [{ user: '', plan: '', windows: [{ name: '5 hours', kind: 'capped', hasShare: true, usedPercent: 100, remainingPercent: 0, limit: 100, display: '100 / 100' }] }] },
+      { provider: 'off-noflag', name: 'Off old', accounts: [{ user: '', plan: '', windows: [{ name: '7 days', kind: 'capped', hasShare: true, usedPercent: 100, remainingPercent: 0, limit: 100, display: '100 / 100' }] }] },
+    ],
+  }
+  const whole = seam.tipWindows(quota, '', { group, view: 'whole' })
+  assert.equal(whole.status.total, 4, '启用的上游数应为 4（原 3 + enabled-flag）：' + whole.status.total)
+  assert.ok(!whole.status.rows.some(row => row.provider === 'deepseek' || row.provider === 'off-noflag'), '停用上游出现在状态行：' + whole.status.rows.map(row => row.provider).join(','))
+  assert.ok(whole.status.rows.some(row => row.provider === 'enabled-flag'), '启用的上游没有计入')
+  const names = whole.rows.map(row => row.name)
+  assert.ok(!names.includes('限流窗口'), '停用上游的限流窗口混进了汇总：' + names.join(','))
+  const provider = seam.tipWindows(quota, '', { group, view: 'provider' })
+  const providers = provider.rows.map(row => row.name)
+  assert.ok(!providers.includes('DeepSeek') && !providers.includes('Off old'), '停用上游出现在按供应商视图：' + providers.join(','))
+  return '上游 ' + whole.status.total + ' / ' + providers.join(',')
+})
+
 check('嵌入控制台的 consoleApi 调用携带所选网关的 gatewayId', () => {
   assert.match(source, /call\('consoleApi', \{\s*gatewayId: gatewayId,/, 'consoleApi 没有传 gatewayId')
   return 'gatewayId 已传递'

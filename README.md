@@ -91,8 +91,28 @@ dsh plugin add link:/path/to/dsh-magpie
 
 升级时，旧版单网关配置里的地址、密钥、显隐与顺序会自动搬进 gateway #1，不用重配。
 
-## 排除故障
+## DSH-GO 手机端
 
+DSH-GO 是手机端独立应用，手机本机引擎有独立的 `DSH_HOME` / profile，不读取本机桌面端的插件安装和配置。原生界面按官方 `docs/plugins/` 协议实现：
+
+| 位置 | 清单声明 | 宿主实现 |
+|---|---|---|
+| 聊天页输入框上方状态条 | `composer.strip`：`id` `summary`、`panel` `quota` | 首个启用网关的今日花费与请求数（≤ 24 字），点击打开额度面板 |
+| 额度面板 | `panels`：`id` `quota`、`placement` `session.tab` / `features` / `chat.panel` / `plugin` | 今日花费/请求/上游卡、状态行、四列表格与刷新按钮；`plugin` 位置显示在插件详情页（较新 App 支持，老 App 自动回退到会话页签） |
+| 设置 | 导出 `Config`（schemastery）+ `apply` 中注册 `ctx.inject(['settings'], … settings.configure({ auto: false }, ctx.fiber))` | 插件详情页和 设置 › 引擎参数 › 插件 展示原生配置表单；因插件自带网页设置页，页首提供「在网页版设置」入口打开完整的多网关配置页 |
+
+安装到手机本机引擎（在 App 的「终端」执行，插件目录需保留在手机文件系统上）：
+
+```sh
+# 建议把插件目录放在 /root/.dsh/dsh-go/plugins/dsh-magpie/
+dsh plugin --profile web add /root/.dsh/dsh-go/plugins/dsh-magpie
+```
+
+- 只改了 `package.json` 的 `dshGo` 时桥接会按文件修改时间自动重读；**改了 `lib/` 里的代码必须在 App 的「引擎」页重启引擎**，卸载重装不会重新加载已载入的代码。
+- 状态条只出现在聊天页；额度面板在对话详情「插件」页签、全部功能、聊天页输入框上方胶囊行最后的「插件」弹层和插件详情页。
+- 若两者都没出现，在插件详情页核对「原生界面」是否列出 `summary` / `quota`、各位置是否被单独关闭、Loader「加载状态」是否有组件失败，并确认插件装在手机本机的 `web` profile 且引擎已重启。DSH-GO 原生协议 v1 没有独立的设置类原生 contribution，设置界面走上面的原生表单与「在网页版设置」入口。
+
+## 排除故障
 | 现象 | 原因与处理 |
 |---|---|
 | 选择器里没有模型 | 看设置页该网关的 `lastError`；地址或密钥不对、网关不可达都会显示在那里 |
@@ -100,6 +120,7 @@ dsh plugin add link:/path/to/dsh-magpie
 | 面板显示「未配置」 | 该网关没有密钥，或已停用 |
 | 额度卡为空 | 网关的 `/magpie/quotas` 对受限密钥返回 403，此时面板隐藏卡片而不是报错 |
 | MCP 同步后未生效 | 配置已写入 profile patch，DSH 通常自动重载；若官方「连接器」列表未刷新，重启 DSH 即可 |
+| DSH-GO 看不到状态条或额度面板 | 手机端需在 App 的「终端」把插件装进手机本机 `web` profile；更新过 `lib/` 后在「引擎」页重启引擎；再到插件详情页「原生界面」核对 `summary` / `quota` 是否正常 |
 
 ## 开发
 

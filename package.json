@@ -56,7 +56,7 @@
           "id": "quota",
           "title": { "zh": "网关额度", "en": "Gateway quota" },
           "icon": "wallet",
-          "placement": ["session.tab", "features", "chat.panel"]
+          "placement": ["session.tab", "features", "chat.panel", "plugin"]
         }
       ]
     }

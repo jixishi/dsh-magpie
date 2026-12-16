@@ -505,10 +505,21 @@
      * (`group/free` lives in group `free`, `@` and `:` survive in neither), but the
      * member list carries the exact pair.
      */
-    function groupForModel(groups, provider, modelId) {
+    function groupForModel(groups, provider, modelId, routingGroup) {
       const id = asText(modelId)
-      const tail = id.slice(id.lastIndexOf('/') + 1).toLowerCase()
       const owner = asText(provider).toLowerCase()
+      // The host marks routing-group models (`routingGroup: true`). A direct
+      // model with the same tail as a group member must never be claimed by
+      // that group: `l-smallbearrr/deepseek-v4.1-flash-1017` is served by
+      // l-smallbearrr alone, while the group `auto-deepseek-v4-1-flash-1017`
+      // happens to list the same provider/model pair as one of its members.
+      if (routingGroup === false) return null
+      const at = id.indexOf('/')
+      if (at > 0) {
+        const prefix = id.slice(0, at).toLowerCase()
+        if (owner !== '' && prefix === owner) return null
+      }
+      const tail = id.slice(id.lastIndexOf('/') + 1).toLowerCase()
       // A group is named after the model it routes, slugged: the model
       // "auto/deepseek-v4.1-flash" is the group "auto-deepseek-v4-1-flash".
       // That is the one match that always holds. The catalogue's `owned_by`
@@ -2547,10 +2558,12 @@
       // gateway-wide tightest four. Empty when the catalogue does not list the model,
       // which falls back to the whole gateway.
       let upstream = ''
+      let routingGroup
       for (const rawEntry of gateway === null ? [] : asArray(gateway.models)) {
         const entry = asObject(rawEntry)
         if (asText(entry.id) !== modelId) continue
         upstream = asText(entry.owner)
+        routingGroup = typeof entry.routingGroup === 'boolean' ? entry.routingGroup : undefined
         break
       }
       const quotaDoc = snapshot.quota !== null ? snapshot.quota : asObject(status.quota)
@@ -2682,7 +2695,7 @@
           rows.push({
             name: dimensionLabel(key),
             left: left,
-            percent: 100 - left,
+            percent: left,
             state: pickText(
               '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · ' + bucket.used + ' 项用尽' : ''),
               (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '% left' + (bucket.used > 0 ? ' · ' + bucket.used + ' used up' : ''),
@@ -2791,7 +2804,7 @@
           rows.push({
             name: bucket.name,
             left: tightest,
-            percent: 100 - tightest,
+            percent: tightest,
             state: pickText(
               '剩余 ' + (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '%' + (bucket.used > 0 ? ' · 用尽' : '') + (who !== '' ? ' · ' + who : '') + money,
               (Number.isInteger(shown) ? shown : shown.toFixed(1)) + '% left' + (bucket.used > 0 ? ' · used up' : '') + (who !== '' ? ' · ' + who : '') + money,
@@ -2821,10 +2834,8 @@
         const tail = id.slice(id.lastIndexOf('/') + 1).toLowerCase()
         const rows = []
         const seenProviders = new Set()
-        for (const rawMember of asArray(asObject(group).members)) {
-          const member = asObject(rawMember)
+        for (const member of asArray(asObject(group).members).map(asObject).filter(memberEnabled)) {
           const provider = asText(member.provider)
-          if (provider === '') continue
           // One upstream can answer for several models in the same group (raccoon
           // holds two here). It is still one upstream: counting each member entry
           // reported 14 upstreams out of 13 and doubled a usable one.
@@ -2911,6 +2922,18 @@
         return list.some(name => name === id || name === tail || (name === 'auto' && id.indexOf('auto/') === 0))
       }
 
+      // A routing group's member is counted only when the gateway enables it:
+      // `providerOff` is the gateway's own off switch, and `ready === false`
+      // marks a member that cannot serve (older hosts send ready without
+      // providerOff). Disabled members are neither upstream count nor quota.
+      const memberEnabled = rawMember => {
+        const member = asObject(rawMember)
+        if (asText(member.provider) === '') return false
+        if (member.providerOff === true) return false
+        if (member.ready === false) return false
+        return true
+      }
+
       const tipWindows = (source, want, options) => {
         const rows = []
         const windows = []
@@ -2955,10 +2978,10 @@
         // per member upstream, per the reader's setting.
         const group = asObject(asObject(options).group)
         const groupView = asText(asObject(options).view) === 'provider' ? 'provider' : 'whole'
-        const memberProviders = new Set(asArray(group.members).map(rawMember => asText(asObject(rawMember).provider)).filter(id => id !== ''))
+        const groupMembers = asArray(group.members).map(asObject).filter(memberEnabled)
+        const memberProviders = new Set(groupMembers.map(member => asText(member.provider)).filter(id => id !== ''))
         const memberAccounts = new Map()
-        for (const rawMember of asArray(group.members)) {
-          const member = asObject(rawMember)
+        for (const member of groupMembers) {
           const id = asText(member.provider)
           if (id !== '' && !memberAccounts.has(id)) memberAccounts.set(id, asNum(member.accounts))
         }
@@ -2986,13 +3009,28 @@
         if (!scoped) return { rows: dimensionRows(windows), scoped: false, label: '', summary: true }
         for (const entry of mine) {
           const rawWindow = entry.rawWindow
+          // A directly served upstream may report only a wallet (no window):
+          // that is money left, not an empty allowance row.
+          if (rawWindow === null) {
+            const balance = asText(entry.balance)
+            const error = asText(entry.error)
+            if (balance !== '' || error !== '') {
+              rows.push({
+                name: balance !== '' ? pickText('余额', 'Balance') : pickText('额度', 'Allowance'),
+                left: null,
+                percent: null,
+                state: balance !== '' ? balance : error,
+              })
+            }
+            continue
+          }
           const info = windowInfo(rawWindow)
           const usedPct = asNum(info.usedPct)
           const remainingPct = asNum(info.remainingPct)
           const left = remainingPct === null ? (usedPct === null ? 100 : 100 - usedPct) : remainingPct
           rows.push({
-            name: asText(info.name) || asText(asObject(rawWindow).name) || pickText('额度', 'Allowance'),
-            percent: Math.max(0, Math.min(100, 100 - left)),
+            name: asText(info.label) || asText(asObject(rawWindow).name) || pickText('额度', 'Allowance'),
+            percent: Math.max(0, Math.min(100, left)),
             left: Math.max(0, Math.min(100, left)),
             // Both the judgement and the words come from the console: a window is used up when
             // the gateway's own remaining figure says so, and the line is the console's own
@@ -3094,7 +3132,7 @@
         // gateway otherwise (see tipWindows).
         const groups = await loadRouteGroups(gateway === null ? '' : gateway.id)
         if (run !== tipRun) return
-        const groupDoc = groupForModel(groups, upstream, modelId)
+        const groupDoc = groupForModel(groups, upstream, modelId, routingGroup)
         const groupView = asText(status.groupQuotaView) === 'provider' ? 'provider' : 'whole'
         const scope = tipWindows(quota, upstream, { group: groupDoc, view: groupView, modelId: modelId })
         const scopedName = scope.label
@@ -3166,7 +3204,9 @@
             track.className = 'dsh-magpie-tip-track'
             const fill = document.createElement('i')
             fill.className = window.left > 30 ? 'is-ok' : window.left > 10 ? 'is-warn' : 'is-low'
-            fill.style.width = window.percent.toFixed(1) + '%'
+            // The bar shows what the row states: the share still left.
+            const width = asNum(window.percent)
+            fill.style.width = Math.max(0, Math.min(100, width === null ? 0 : width)).toFixed(1) + '%'
             track.append(fill)
             row.append(line, track)
           } else {

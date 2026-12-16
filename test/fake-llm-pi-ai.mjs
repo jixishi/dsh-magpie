@@ -29,6 +29,7 @@ export function createPiAiSettings(seed = { providers: {} }) {
   let value = structuredClone(seed)
   let revision = 0
   const listeners = new Set()
+  const presentations = []
 
   const describe = () => [{
     ns: 'llm-pi-ai',
@@ -49,6 +50,16 @@ export function createPiAiSettings(seed = { providers: {} }) {
 
   return {
     describe,
+    /** Record the calling plugin's page policy (`configure({ auto: false }, fiber)`). */
+    configure(presentation, owner) {
+      presentations.push({ presentation: { ...presentation }, owner })
+      return () => {
+        const index = presentations.findIndex(entry => entry.owner === owner)
+        if (index >= 0) presentations.splice(index, 1)
+      }
+    },
+    /** Test-only: the policies registered so far. */
+    get presentations() { return presentations.slice() },
     /** Reset live fields, then write the given ones — omission deletes. */
     async replace(ns, section, expected) {
       if (ns !== 'llm-pi-ai') throw new Error('unknown settings ns ' + ns)

@@ -133,6 +133,19 @@ function startGateway() {
       send(200, { servers: [{ name: 'search', title: 'Search', path: '/mcp/magpie/search' }] })
       return
     }
+    if (url.pathname.endsWith('/api/groups')) {
+      send(200, {
+        groups: [{
+          id: 'auto/alpha',
+          name: 'Alpha',
+          memberInfo: [
+            { id: 'lane-one/alpha', provider: 'lane-one', model: 'alpha', name: 'Lane One', on: 2, ready: true },
+            { id: 'off/alpha', provider: 'off', model: 'alpha', name: 'Off', on: 0, ready: false, providerOff: true },
+          ],
+        }],
+      })
+      return
+    }
     if (url.pathname.endsWith('/api/library')) {
       state.libraryCalls += 1
       send(200, state.hubEnabled
@@ -210,12 +223,14 @@ async function boot(home, config = {}) {
   process.env.DSH_HOME = home
   process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'desktop')
 
-  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings(), credentials: createCredentialStore(), dshGo: { panels: new Map(), strips: new Map() } }
+  const fiber = { tag: 'dsh-magpie-fiber' }
+  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings(), credentials: createCredentialStore(), dshGo: { panels: new Map(), strips: new Map() }, fiber }
   const noop = () => {}
   const { apply } = await import(`../lib/index.js?host=${Math.random()}`)
 
   apply({
     logger: { info: noop, warn: noop, error: noop },
+    fiber,
     // The plugin resolves its host seams through `ctx.get(name)`.
     get: name => {
       if (name === 'settings') return captured.settings
@@ -230,6 +245,7 @@ async function boot(home, config = {}) {
       const hub = captured.dshGo
       const services = {
         webServer: { register: spec => captured.routes.set(spec.path, spec) },
+        settings: captured.settings,
         dshGo: {
           panel: (id, spec) => { hub.panels.set(id, spec) },
           strip: (id, dataFn) => { hub.strips.set(id, dataFn) },
@@ -237,10 +253,11 @@ async function boot(home, config = {}) {
       }
       const child = {
         get: name => services[name],
+        settings: services.settings,
         dshGo: services.dshGo,
         effect: inner => { const c = inner(); return typeof c === 'function' ? c : noop },
       }
-      if (Array.isArray(names) && names.some(name => name === 'webServer' || name === 'dshGo')) fn(child)
+      if (Array.isArray(names) && names.some(name => name === 'webServer' || name === 'dshGo' || name === 'settings')) fn(child)
     },
     llm: {
       registerAdapter: (ids, instance) => { captured.providers = ids; return noop },
@@ -540,8 +557,16 @@ await check('额度卡不会被误当成「窗口」一屏铺开', async () => {
   return names.join(', ')
 })
 
-await check('dsh-go 原生状态条与额度面板注册并推送真实数据', () => {
+await check('dsh-go 原生状态条与额度面板注册并推送真实数据', async () => {
   const hub = plugin.dshGo
+  assert.equal(plugin.settings.presentations.length, 1, '没有注册 settings.configure 页面策略')
+  assert.deepEqual(plugin.settings.presentations[0].presentation, { auto: false }, '页面策略不是 auto:false')
+  assert.equal(plugin.settings.presentations[0].owner, plugin.fiber, '页面策略没有绑定插件自身 fiber')
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const panels = manifest.dshGo?.contributes?.panels ?? []
+  const quota = panels.find(entry => entry.id === 'quota')
+  assert.ok(quota, 'manifest 缺少 quota 面板')
+  assert.ok(quota.placement.includes('plugin'), 'quota 面板没有声明 plugin 位置：' + quota.placement.join(','))
   assert.ok(hub.panels.has('quota'), '没有注册额度面板 quota')
   assert.ok(hub.strips.has('summary'), '没有注册状态条 summary')
   const view = hub.panels.get('quota').view({ sessionId: 's1' }, { protocol: 1, locale: 'zh' })
@@ -683,7 +708,19 @@ await check('有管理密钥时优先读 /api/library，且多网关同步互不
   return 'admin 优先 + 网关行隔离 + 行开关'
 })
 
+await check('routeGroups 透传 providerOff，供卡片只统计启用的组成员', async () => {
+  const value = await callOp(plugin, 'routeGroups', { gatewayId: 'gw-3' })
+  const group = value.groups.find(row => row.id === 'auto/alpha')
+  assert.ok(group, '没有返回分组')
+  assert.equal(group.members.length, 2)
+  assert.equal(group.members[0].providerOff, false)
+  assert.equal(group.members[1].providerOff, true)
+  assert.equal(group.members[1].ready, false)
+  return group.members.map(member => member.provider + ':' + member.providerOff).join(' / ')
+})
+
 await check('saveGateway 增删改与启用开关都在真实回执里', async () => {
+
   let status = await callOp(plugin, 'saveGateway', { name: 'Second', baseUrl, apiKey: 'k2', enabled: true })
   assert.equal(status.gateways.length, 4)
   const created = status.gateways.find(g => g.name === 'Second')
