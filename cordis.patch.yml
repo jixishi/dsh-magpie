@@ -20,3 +20,5 @@
         adminUrl: ''
         refreshSeconds: 300
         quotaSeconds: 120
+        webSearchMode: replace
+        skillSyncEnabled: true

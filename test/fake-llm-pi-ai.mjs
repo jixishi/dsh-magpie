@@ -1,6 +1,6 @@
 /**
  * In-memory stand-ins for the two host seams the plugin writes through:
- * the settings document (`llm-pi-ai`) and the credentials store.
+ * the settings documents (`llm-pi-ai`, `web`) and the credentials store.
  *
  * They are deliberately small and faithful to the semantics that matter:
  *
@@ -8,6 +8,8 @@
  *     route deletes it; `settings.update` merges objects, so it cannot delete.
  *     A test that swapped one for the other would pass while the real plugin
  *     leaked stale routes.
+ *   * The `web` section carries inherited defaults (`fetchProvider: 'http'`)
+ *     and the user's explicit override in `user`, like the real settings form.
  *   * `credentials.resolve` reads what `set` wrote, and nothing else.
  *
  * Nothing here reaches into plugin internals: the values asserted are what a
@@ -21,24 +23,53 @@ function liveFields(section) {
     : { providers: {} }
 }
 
+const WEB_DEFAULTS = { fetchProvider: 'http' }
+
+function cleanWebUser(section) {
+  const out = {}
+  if (section && typeof section === 'object' && !Array.isArray(section)) {
+    for (const [key, value] of Object.entries(section)) {
+      if (value !== undefined) out[key] = structuredClone(value)
+    }
+  }
+  return out
+}
+
 /**
- * A settings service holding one `llm-pi-ai` section.
- * @param {object} seed initial section value ({ providers: {...} })
+ * A settings service holding one `llm-pi-ai` section and one `web` section.
+ * @param {object} seed initial `llm-pi-ai` section value ({ providers: {...} })
+ * @param {object} webSeed initial explicit `web` user overrides
  */
-export function createPiAiSettings(seed = { providers: {} }) {
+export function createPiAiSettings(seed = { providers: {} }, webSeed = {}) {
   let value = structuredClone(seed)
   let revision = 0
+  let webUser = cleanWebUser(webSeed)
+  let webRevision = 0
   const listeners = new Set()
   const presentations = []
 
-  const describe = () => [{
-    ns: 'llm-pi-ai',
-    autoGenerate: false,
-    schema: {},
-    value: structuredClone(value),
-    revision,
-    applies: 'live',
-  }]
+  const webValue = () => ({ ...WEB_DEFAULTS, ...structuredClone(webUser) })
+
+  const describe = () => [
+    {
+      ns: 'llm-pi-ai',
+      autoGenerate: false,
+      schema: {},
+      value: structuredClone(value),
+      revision,
+      applies: 'live',
+    },
+    {
+      ns: 'web',
+      autoGenerate: false,
+      schema: {},
+      value: webValue(),
+      base: structuredClone(WEB_DEFAULTS),
+      user: structuredClone(webUser),
+      revision: webRevision,
+      applies: 'live',
+    },
+  ]
 
   const commit = next => {
     value = next
@@ -46,6 +77,11 @@ export function createPiAiSettings(seed = { providers: {} }) {
     for (const listener of [...listeners]) {
       try { listener(next) } catch { /* contained, like the real seam */ }
     }
+  }
+
+  const commitWeb = next => {
+    webUser = cleanWebUser(next)
+    webRevision += 1
   }
 
   return {
@@ -62,6 +98,15 @@ export function createPiAiSettings(seed = { providers: {} }) {
     get presentations() { return presentations.slice() },
     /** Reset live fields, then write the given ones — omission deletes. */
     async replace(ns, section, expected) {
+      if (ns === 'web') {
+        if (expected !== undefined && expected !== webRevision) {
+          const error = new Error('settings conflict')
+          error.code = 'SETTINGS_CONFLICT'
+          throw error
+        }
+        commitWeb(section)
+        return
+      }
       if (ns !== 'llm-pi-ai') throw new Error('unknown settings ns ' + ns)
       if (expected !== undefined && expected !== revision) {
         const error = new Error('settings conflict')
@@ -72,15 +117,23 @@ export function createPiAiSettings(seed = { providers: {} }) {
     },
     /** Merge objects — cannot remove a key. Present so a misuse is visible. */
     async update(ns, patch) {
+      if (ns === 'web') {
+        const base = cleanWebUser(webUser)
+        commitWeb({ ...base, ...cleanWebUser(patch) })
+        return
+      }
       if (ns !== 'llm-pi-ai') throw new Error('unknown settings ns ' + ns)
       const base = liveFields(value)
       const merged = { ...base, ...structuredClone(patch) }
       merged.providers = { ...base.providers, ...(patch.providers ?? {}) }
       commit(merged)
     },
-    /** The current document — what the Models page reads. */
+    /** The current `llm-pi-ai` document — what the Models page reads. */
     get value() { return structuredClone(value) },
     get revision() { return revision },
+    /** The current `web` document — what the native web seam reads. */
+    get web() { return webValue() },
+    get webRevision() { return webRevision },
     onDidChange(fn) { listeners.add(fn); return () => listeners.delete(fn) },
   }
 }

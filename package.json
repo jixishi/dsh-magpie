@@ -3,7 +3,7 @@
   "version": "0.1.1",
   "private": true,
   "type": "module",
-  "description": "Magpie gateway for DeepSeek Harness: auto-registers the gateway's models, shows key quota on the model selector, hides and orders models, registers the gateway's MCP servers, and opens the gateway console from the sidebar.",
+  "description": "Magpie gateway for DeepSeek Harness: auto-registers the gateway's models, shows key quota on the model selector, hides and orders models, registers the gateway's MCP servers, bridges the gateway search MCP to DSH native web_search/web_fetch, syncs the gateway Library skills virtually into DSH with per-skill local-first/gateway-first overrides, and opens the gateway console from the sidebar.",
   "main": "lib/index.js",
   "exports": {
     ".": {

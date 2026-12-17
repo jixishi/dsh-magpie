@@ -91,6 +91,25 @@ const STATUS = {
       models: MODELS, hidden: ['auto/beta'], order: [],
     },
   ],
+  skillSync: {
+    enabled: true,
+    gatewayId: 'gw-1',
+    gatewayName: 'Starss',
+    libraryCount: 6,
+    eligibleCount: 4,
+    skillCount: 2,
+    enabledCount: 2,
+    disabledCount: 0,
+    skippedCount: 3,
+    loadedAt: 1794386700000,
+    checkedAt: 1794386700000,
+    syncing: false,
+    lastError: '',
+    conflicts: [
+      { name: 'shared-skill', localProvider: 'filesystem', localSource: 'user-dsh', choice: 'local-first' },
+    ],
+    activeAgentScopes: 1,
+  },
 }
 
 const QUOTA = {
@@ -164,6 +183,16 @@ const MCP = {
   lastError: '',
 }
 
+const SKILL_DETAIL = {
+  ...STATUS.skillSync,
+  skills: [
+    { name: 'remote-only', enabled: true, description: 'Remote skill description', modelInvocable: true, userInvocable: true, fileCount: 2 },
+    { name: 'shared-skill', enabled: true, description: 'Shared skill description', modelInvocable: false, userInvocable: true, fileCount: 1 },
+  ],
+  skipped: [{ name: 'broken-no-skill', reason: '缺少 SKILL.md' }],
+  notModified: false,
+}
+
 /** Answer the plugin's own HTTP bridge with the payloads above. */
 const seenOps = []
 function makeFetch() {
@@ -178,6 +207,8 @@ function makeFetch() {
         case 'adminData': return ADMIN
         case 'usage': return USAGE
         case 'mcpList': return MCP
+        case 'skillList': return SKILL_DETAIL
+        case 'skillSync': return SKILL_DETAIL
         case 'probe': return { models: 3, modelError: '', quota: { key: 'Starss', alerts: [], lastError: '' }, mcpServers: 1, mcpError: '', checkedAt: 1 }
         default: return JSON.parse(JSON.stringify(STATUS))
       }
@@ -490,6 +521,41 @@ check('设置页渲染网关列表并给出最终注册名', () => {
   assert.match(view.text, /Magpie-Starss/, '没有显示最终注册名')
   assert.match(view.text, /网关/, '没有网关相关文案')
   return view.text.replace(/\s+/g, ' ').slice(0, 80)
+})
+
+check('设置页提供原生搜索桥接模式切换', () => {
+  const view = panel(Settings, {})
+  assert.match(view.text, /原生搜索桥接/, '设置页没有搜索桥接标签')
+  assert.match(view.text, /替换原生搜索/, '设置页没有替换模式选项')
+  assert.match(view.text, /仅注册 provider/, '设置页没有注册模式选项')
+  return 'replace / register 可选'
+})
+
+check('设置页提供 Skill 虚拟同步开关与逐同名冲突选择', () => {
+  // Fold sections start collapsed; open only the conflict fold for this check.
+  storage.set('dsh-magpie-skill-conflicts-open', '1')
+  try {
+    const view = panel(Settings, {})
+    assert.match(view.text, /Magpie Skill 虚拟同步/, '缺少 Skill 虚拟同步卡片')
+    assert.match(view.text, /纯虚拟/, '缺少纯虚拟说明')
+    assert.match(view.text, /已启用虚拟 Skill 同步/, '缺少启用状态')
+    assert.match(view.text, /Library 条目 6/, '缺少 Library 统计')
+    assert.match(view.text, /已启用 2 \/ 已停用 0/, '缺少 Skill 启用/停用计数')
+    assert.match(view.text, /同名冲突（1）/, '缺少同名冲突计数')
+    assert.match(view.text, /shared-skill/, '缺少同名冲突项')
+    assert.match(view.text, /本地来源：user-dsh/, '缺少本地来源')
+    assert.match(view.text, /本地优先/, '缺少本地优先文案')
+    assert.match(view.text, /远程优先（网关覆盖本地）/, '缺少远程优先文案')
+    const select = view.elements.find(e => e?.type === 'select' && String(e?.props?.['aria-label'] || '').includes('shared-skill'))
+    assert.ok(select, '缺少逐项冲突下拉框')
+    assert.equal(select.props.value, 'local-first')
+    const optionValues = view.elements.filter(e => e?.type === 'option').map(e => e?.props?.value)
+    assert.ok(optionValues.includes('local-first'), '缺少本地优先选项')
+    assert.ok(optionValues.includes('gateway-first'), '缺少远程优先选项')
+  } finally {
+    storage.delete('dsh-magpie-skill-conflicts-open')
+  }
+  return '逐项 local-first / gateway-first'
 })
 
 check('设置页不渲染额度卡片', () => {
@@ -889,6 +955,11 @@ check('插件自身界面跟随 DSH locale：设置页、网关面板与插槽�
   assert.match(settings.text, /Magpie Gateway/, '设置页标题未切到英文')
   assert.match(settings.text, /Gateways/, '网关列表卡片未切到英文')
   assert.match(settings.text, /Add gateway/, '新增按钮未切到英文')
+  assert.match(settings.text, /Magpie skill virtual sync/, 'Skill 卡片未切到英文')
+  assert.match(settings.text, /Virtual skill sync enabled/, 'Skill 状态未切到英文')
+  assert.match(settings.text, /Same-name conflicts \(1\)/, '同名冲突标题未切到英文')
+  assert.match(settings.text, /enabled 2 \/ disabled 0/, 'Skill 启用/停用计数未切到英文')
+  assert.ok(!/虚拟同步|已启用虚拟|同名冲突|本地优先|远程优先|本地来源/.test(settings.text), 'Skill 卡片仍有中文界面文案：' + settings.text.replace(/\s+/g, ' ').slice(0, 200))
   assert.ok(!/网关列表|还没有配置任何网关|新增网关|注册为/.test(settings.text), '设置页仍有中文界面文案：' + settings.text.replace(/\s+/g, ' ').slice(0, 160))
   const consoleView = panel(Panel, {})
   assert.match(consoleView.text, /Gateway Manager/, '网关管理面板标题未切到英文')

@@ -83,8 +83,63 @@ const CONSOLE_CARDS = [
   },
 ]
 
+const SEARCH_TEXT = [
+  '1. Example One — https://example.com/one',
+  'First snippet line.',
+  '',
+  '2. Example Two — https://example.com/two',
+  'Second snippet.',
+].join('\n')
+
+/** The gateway Library fixture used by the pure virtual skill sync tests. */
+function defaultLibrarySkills() {
+  const b64 = text => Buffer.from(text, 'utf8').toString('base64')
+  const remoteOnly = [
+    '---',
+    'name: remote-only',
+    'description: >',
+    '  Remote skill line one',
+    '  remote skill line two',
+    'whenToUse: 当需要远程示例时',
+    'metadata:',
+    '  source: magpie',
+    '---',
+    '# Remote Only',
+    '',
+    'Gateway body here.',
+    '',
+  ].join('\n')
+  const shared = [
+    '---',
+    'name: shared-skill',
+    'description: Shared skill description',
+    'disable-model-invocation: true',
+    '---',
+    '# Shared Skill',
+    '',
+    'Gateway body.',
+    '',
+  ].join('\n')
+  const otherAgent = [
+    '---',
+    'name: other-agent',
+    'description: Only offered to another agent',
+    '---',
+    '# Other Agent',
+    '',
+  ].join('\n')
+  return [
+    { name: 'remote-only', agents: ['dsh'], files: { 'SKILL.md': b64(remoteOnly), 'README.md': b64('readme') } },
+    { name: 'shared-skill', agents: ['dsh', 'claude'], files: { 'SKILL.md': b64(shared) } },
+    { name: 'other-agent', agents: ['claude'], files: { 'SKILL.md': b64(otherAgent) } },
+    { name: 'broken-no-skill', agents: ['dsh'], files: { 'README.md': b64('no skill here') } },
+    { name: 'broken-frontmatter', agents: ['dsh'], files: { 'SKILL.md': b64('# Missing frontmatter\n') } },
+    null,
+  ]
+}
+
 function startGateway() {
-  const state = { calls: 0, lastAuth: '', modelAuth: '', meCalls: 0, adminSignins: 0, hubEnabled: false, libraryCalls: 0, hubProbes: 0 }
+  const state = { calls: 0, lastAuth: '', modelAuth: '', meCalls: 0, adminSignins: 0, hubEnabled: false, libraryCalls: 0, hubProbes: 0, mcpSearchCalls: [], lastSearchSession: '', mcpSearchAuth: '', mcpOnlySearch: false, libraryRequests: 0, libraryIfNoneMatch: '', libraryAuth: '', libraryEtag: '"lib-1"', librarySkills: null }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x')
     state.calls += 1
@@ -130,7 +185,11 @@ function startGateway() {
       return
     }
     if (url.pathname.endsWith('/magpie/mcp')) {
-      send(200, { servers: [{ name: 'search', title: 'Search', path: '/mcp/magpie/search' }] })
+      const servers = [
+        { name: 'search', title: 'Search', path: '/mcp/magpie/search' },
+        { name: 'magpie-web-search', title: 'Magpie Web Search', path: '/mcp/magpie/web-search' },
+      ]
+      send(200, { servers: state.mcpOnlySearch ? servers.filter(server => server.name === 'magpie-web-search') : servers })
       return
     }
     if (url.pathname.endsWith('/api/groups')) {
@@ -144,6 +203,72 @@ function startGateway() {
           ],
         }],
       })
+      return
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/mcp/magpie/web-search')) {
+      state.mcpSearchAuth = state.lastAuth
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      let body = {}
+      try { body = JSON.parse(raw) } catch { body = {} }
+      state.mcpSearchCalls.push(body)
+      const sendRpc = (result, extraHeaders = {}) => {
+        res.writeHead(200, { 'content-type': 'application/json', ...extraHeaders })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }))
+      }
+      if (body.method === 'initialize') {
+        sendRpc({
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'magpie-web-search', version: '9.9.9' },
+        }, { 'mcp-session-id': 'test-session' })
+        return
+      }
+      if (body.method === 'tools/call') {
+        state.lastSearchSession = String(req.headers['mcp-session-id'] || '')
+        const name = body.params && body.params.name
+        const args = body.params && body.params.arguments ? body.params.arguments : {}
+        if (name === 'web_search' && String(args.query).includes('fail')) {
+          sendRpc({ content: [{ type: 'text', text: 'search backend failed' }], isError: true })
+          return
+        }
+        if (name === 'web_search' && String(args.query).includes('sse')) {
+          const doc = { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: SEARCH_TEXT }], isError: false } }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end('event: message\ndata: ' + JSON.stringify(doc) + '\n\n')
+          return
+        }
+        if (name === 'web_search') {
+          sendRpc({ content: [{ type: 'text', text: SEARCH_TEXT }], isError: false })
+          return
+        }
+        if (name === 'web_fetch') {
+          const target = String(args.url || '')
+          const text = target.includes('truncated')
+            ? 'URL: ' + target + '\nTitle: Example Page\n\nBody text\n\n[5 more characters: call web_fetch with offset=22 to read on]'
+            : 'URL: ' + target + '\nTitle: Example Page\n\nBody text'
+          sendRpc({ content: [{ type: 'text', text }], isError: false })
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'unknown tool ' + name } }))
+        return
+      }
+      sendRpc({})
+      return
+    }
+    if (url.pathname.endsWith('/magpie/library')) {
+      state.libraryRequests += 1
+      state.libraryAuth = String(req.headers.authorization || '')
+      state.libraryIfNoneMatch = String(req.headers['if-none-match'] || '')
+      if (state.libraryIfNoneMatch !== '' && state.libraryIfNoneMatch === state.libraryEtag) {
+        res.writeHead(304, { etag: state.libraryEtag })
+        res.end()
+        return
+      }
+      const skills = state.librarySkills === null ? defaultLibrarySkills() : state.librarySkills
+      res.writeHead(200, { 'content-type': 'application/json', etag: state.libraryEtag })
+      res.end(JSON.stringify({ instructions: '', mcp: [], skills }))
       return
     }
     if (url.pathname.endsWith('/api/library')) {
@@ -218,13 +343,89 @@ async function makeHome(settings) {
   return home
 }
 
+/** Minimal ctx.web stand-in: registries plus the disposer each registration returns. */
+function createFakeWeb() {
+  const searchProviders = new Map()
+  const fetchProviders = new Map()
+  return {
+    searchProviders,
+    fetchProviders,
+    registerSearchProvider(provider) {
+      if (searchProviders.has(provider.id)) throw new Error('duplicate web search provider ' + provider.id)
+      searchProviders.set(provider.id, provider)
+      return () => { searchProviders.delete(provider.id) }
+    },
+    registerFetchProvider(provider) {
+      if (fetchProviders.has(provider.id)) throw new Error('duplicate web fetch provider ' + provider.id)
+      fetchProviders.set(provider.id, provider)
+      return () => { fetchProviders.delete(provider.id) }
+    },
+  }
+}
+
+/** A DSH skill provider layer stand-in keyed like ctx.skills. */
+function createFakeSkillLayer() {
+  const providers = new Map()
+  const layer = {
+    providers,
+    listRows: [],
+    invalidations: 0,
+    listCalls: [],
+    registerProvider(factory) {
+      const controller = new AbortController()
+      const control = {
+        signal: controller.signal,
+        invalidate: () => { layer.invalidations += 1 },
+      }
+      const provider = typeof factory === 'function' ? factory(control) : factory
+      const key = provider && provider.name ? provider.name : 'provider-' + providers.size
+      providers.set(key, provider)
+      return () => {
+        providers.delete(key)
+        controller.abort()
+      }
+    },
+    async list(options = {}) {
+      layer.listCalls.push(options)
+      return layer.listRows
+    },
+  }
+  return layer
+}
+
 /** Boot the plugin against a home and capture what it registered. */
-async function boot(home, config = {}) {
+async function boot(home, config = {}, options = {}) {
   process.env.DSH_HOME = home
   process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'desktop')
 
   const fiber = { tag: 'dsh-magpie-fiber' }
-  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings(), credentials: createCredentialStore(), dshGo: { panels: new Map(), strips: new Map() }, fiber }
+  const skills = createFakeSkillLayer()
+  const agentItems = []
+  const listeners = new Map()
+  const on = (name, handler) => {
+    const list = listeners.get(name) || []
+    list.push(handler)
+    listeners.set(name, list)
+    return () => {
+      const at = list.indexOf(handler)
+      if (at >= 0) list.splice(at, 1)
+    }
+  }
+  const agents = {
+    items: agentItems,
+    list: () => agentItems,
+    get: id => agentItems.find(agent => agent.id === id),
+  }
+  const emit = (name, payload) => {
+    for (const handler of [...(listeners.get(name) || [])]) handler(payload)
+  }
+  const addAgent = id => {
+    const layer = createFakeSkillLayer()
+    const agent = { id, layer, ctx: { get: name => (name === 'skills' ? layer : undefined), skills: layer } }
+    agentItems.push(agent)
+    return agent
+  }
+  const captured = { providers: [], routes: new Map(), settings: createPiAiSettings({ providers: {} }, options.web), credentials: createCredentialStore(), web: createFakeWeb(), dshGo: { panels: new Map(), strips: new Map() }, fiber, skills, agents, addAgent, emit, listeners }
   const noop = () => {}
   const { apply } = await import(`../lib/index.js?host=${Math.random()}`)
 
@@ -236,16 +437,23 @@ async function boot(home, config = {}) {
       if (name === 'settings') return captured.settings
       if (name === 'credentials') return captured.credentials
       if (name === 'llm') return captured.llm
+      if (name === 'web') return captured.web
+      if (name === 'skills') return captured.skills
+      if (name === 'agents') return captured.agents
       if (name === 'attachments') return undefined
       return undefined
     },
     emit: noop,
+    on,
     effect: fn => { const c = fn(); return typeof c === 'function' ? c : noop },
     inject: (names, fn) => {
       const hub = captured.dshGo
       const services = {
         webServer: { register: spec => captured.routes.set(spec.path, spec) },
         settings: captured.settings,
+        web: captured.web,
+        skills: captured.skills,
+        agents: captured.agents,
         dshGo: {
           panel: (id, spec) => { hub.panels.set(id, spec) },
           strip: (id, dataFn) => { hub.strips.set(id, dataFn) },
@@ -254,10 +462,14 @@ async function boot(home, config = {}) {
       const child = {
         get: name => services[name],
         settings: services.settings,
+        web: services.web,
+        skills: services.skills,
+        agents: services.agents,
         dshGo: services.dshGo,
+        on,
         effect: inner => { const c = inner(); return typeof c === 'function' ? c : noop },
       }
-      if (Array.isArray(names) && names.some(name => name === 'webServer' || name === 'dshGo' || name === 'settings')) fn(child)
+      if (Array.isArray(names) && names.some(name => name === 'webServer' || name === 'dshGo' || name === 'settings' || name === 'web' || name === 'skills' || name === 'agents')) fn(child)
     },
     llm: {
       registerAdapter: (ids, instance) => { captured.providers = ids; return noop },
@@ -393,6 +605,119 @@ await check('每个网关的分类计数可用于分 tab', async () => {
   assert.deepEqual(row.channels.channels.map(c => c.name), ['direct'])
   assert.equal(row.channels.channels[0].count, 2)
   return '路由组 2 / direct 2'
+})
+
+await check('默认配置把网关搜索 MCP 注册为 DSH 原生 web provider 并替代选择', async () => {
+  const search = plugin.web.searchProviders.get('magpie-web-search')
+  const fetchProvider = plugin.web.fetchProviders.get('magpie-web-search')
+  assert.ok(search, '没有注册 search provider')
+  assert.ok(fetchProvider, '没有注册 fetch provider')
+  assert.equal(search.title, 'Magpie Web Search')
+  assert.equal(search.available(), true)
+  assert.equal(await search.ready(), true)
+  const webDescriptor = plugin.settings.describe().find(row => row.ns === 'web')
+  assert.ok(webDescriptor, '宿主没有 web 设置命名空间')
+  assert.equal(webDescriptor.user.searchProvider, 'magpie-web-search')
+  assert.equal(webDescriptor.user.fetchProvider, 'magpie-web-search')
+  assert.equal(webDescriptor.value.searchProvider, 'magpie-web-search')
+  assert.equal(webDescriptor.value.fetchProvider, 'magpie-web-search')
+  const saved = JSON.parse(await readFile(join(home, 'storages', 'magpie', 'settings.json'), 'utf8'))
+  assert.equal(saved.webSearchMode, '')
+  assert.equal(saved.webSearchBridge.pinned, true)
+  assert.deepEqual(saved.webSearchBridge.previous, {})
+  const status = await callOp(plugin, 'status')
+  assert.equal(status.webSearchMode, 'replace')
+  return 'search+fetch → magpie-web-search'
+})
+
+await check('原生 provider 调用网关 magpie-web-search MCP 并解析结果', async () => {
+  const search = plugin.web.searchProviders.get('magpie-web-search')
+  const fetchProvider = plugin.web.fetchProviders.get('magpie-web-search')
+  gateway.state.mcpSearchCalls.length = 0
+  const found = await search.search({ query: 'hello', maxResults: 3 }, new AbortController().signal)
+  assert.deepEqual(found.sources.map(source => source.url), ['https://example.com/one', 'https://example.com/two'])
+  assert.equal(found.sources[0].title, 'Example One')
+  assert.equal(found.sources[0].snippet, 'First snippet line.')
+  assert.equal(found.truncated, false)
+  const searchCall = gateway.state.mcpSearchCalls.find(row => row.method === 'tools/call')
+  assert.ok(searchCall, '没有发 tools/call')
+  assert.equal(searchCall.params.name, 'web_search')
+  assert.deepEqual(searchCall.params.arguments, { query: 'hello', count: 3 })
+  assert.equal(gateway.state.mcpSearchAuth, 'Bearer test-key')
+  assert.equal(gateway.state.lastSearchSession, 'test-session')
+  const sse = await search.search({ query: 'sse query', maxResults: 2 })
+  assert.equal(sse.sources.length, 2)
+  const page = await fetchProvider.fetch({ url: 'https://example.com/truncated-page' })
+  assert.equal(page.url, 'https://example.com/truncated-page')
+  assert.equal(page.statusCode, 200)
+  assert.equal(page.body.kind, 'text')
+  assert.match(page.body.content, /^# Example Page/)
+  assert.match(page.body.content, /Body text/)
+  assert.equal(page.truncated, true)
+  const full = await fetchProvider.fetch({ url: 'https://example.com/full' })
+  assert.equal(full.truncated, false)
+  const fetchCall = gateway.state.mcpSearchCalls.filter(row => row.method === 'tools/call').find(row => row.params.name === 'web_fetch')
+  assert.equal(fetchCall.params.arguments.max_chars, 100000)
+  return 'MCP web_search + web_fetch 解析通过'
+})
+
+await check('网关搜索 MCP isError 映射为 WebError', async () => {
+  const search = plugin.web.searchProviders.get('magpie-web-search')
+  await assert.rejects(() => search.search({ query: 'please fail' }), error => {
+    assert.equal(error.name, 'WebError')
+    assert.equal(error.code, 'WEB_PROVIDER_ERROR')
+    assert.match(error.message, /search backend failed/)
+    return true
+  })
+  return 'WEB_PROVIDER_ERROR'
+})
+
+await check('运行中切换 replace/register 会改写或恢复 DSH web 选择', async () => {
+  const toRegister = await callOp(plugin, 'setWebSearchMode', { value: 'register' })
+  assert.equal(toRegister.webSearchMode, 'register')
+  let webDescriptor = plugin.settings.describe().find(row => row.ns === 'web')
+  assert.equal(webDescriptor.user.searchProvider, undefined)
+  assert.equal(webDescriptor.user.fetchProvider, undefined)
+  const toReplace = await callOp(plugin, 'setWebSearchMode', { value: 'replace' })
+  assert.equal(toReplace.webSearchMode, 'replace')
+  webDescriptor = plugin.settings.describe().find(row => row.ns === 'web')
+  assert.equal(webDescriptor.user.searchProvider, 'magpie-web-search')
+  assert.equal(webDescriptor.user.fetchProvider, 'magpie-web-search')
+  return 'replace ↔ register'
+})
+
+await check('register 配置只注册 provider，不改 DSH web 选择', async () => {
+  const regHome = await makeHome({ gateways: [{ id: 'gw-1', name: 'Reg', baseUrl, apiKey: 'reg-key', enabled: true }], gatewayState: {} })
+  const reg = await boot(regHome, { webSearchMode: 'register' }, { web: { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' } })
+  assert.ok(reg.web.searchProviders.has('magpie-web-search'))
+  assert.ok(reg.web.fetchProviders.has('magpie-web-search'))
+  const webDescriptor = reg.settings.describe().find(row => row.ns === 'web')
+  assert.equal(webDescriptor.user.searchProvider, 'deepseek-search-api')
+  assert.equal(webDescriptor.user.fetchProvider, 'deepseek-fetch-api')
+  const saved = JSON.parse(await readFile(join(regHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+  assert.notEqual(saved.webSearchBridge?.pinned, true)
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'desktop')
+  return 'provider 已注册，选择未动'
+})
+
+await check('从 replace 重启到 register 会恢复被替代前的 DSH web 选择', async () => {
+  const switchHome = await makeHome({ gateways: [{ id: 'gw-1', name: 'Switch', baseUrl, apiKey: 'switch-key', enabled: true }], gatewayState: {} })
+  const first = await boot(switchHome, {}, { web: { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' } })
+  let webDescriptor = first.settings.describe().find(row => row.ns === 'web')
+  assert.equal(webDescriptor.user.searchProvider, 'magpie-web-search')
+  assert.equal(webDescriptor.user.fetchProvider, 'magpie-web-search')
+  const savedAfterReplace = JSON.parse(await readFile(join(switchHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+  assert.deepEqual(savedAfterReplace.webSearchBridge.previous, { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' })
+  const second = await boot(switchHome, { webSearchMode: 'register' }, { web: { searchProvider: 'magpie-web-search', fetchProvider: 'magpie-web-search' } })
+  webDescriptor = second.settings.describe().find(row => row.ns === 'web')
+  assert.equal(webDescriptor.user.searchProvider, 'deepseek-search-api')
+  assert.equal(webDescriptor.user.fetchProvider, 'deepseek-fetch-api')
+  const savedAfterRegister = JSON.parse(await readFile(join(switchHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+  assert.equal(savedAfterRegister.webSearchBridge.pinned, false)
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'desktop')
+  return '恢复 deepseek-search-api / deepseek-fetch-api'
 })
 
 await check('隐藏一个模型后适配器目录少一个', async () => {
@@ -600,8 +925,9 @@ await check('MCP 列表按网关读取（hub 关闭时列出独立端点）', as
   assert.equal(value.gatewayId, 'gw-1')
   assert.equal(value.hub, null)
   assert.match(value.servers[0].url, /\/mcp\/magpie\/search$/)
+  assert.deepEqual(value.skippedServers, ['magpie-web-search'], 'replace 模式没有跳过独立搜索端点')
   assert.ok(gateway.state.hubProbes > probes, '没有探测 hub 开关')
-  return value.servers[0].url
+  return value.servers[0].url + ' / skipped ' + value.skippedServers.join(',')
 })
 
 await check('MCP 同步写入 mcp-manager/server 行，密钥走凭据引用，不覆盖别人的行', async () => {
@@ -619,9 +945,12 @@ await check('MCP 同步写入 mcp-manager/server 行，密钥走凭据引用，�
   ].join('\n'), 'utf8')
   const value = await callOp(plugin, 'mcpSync', { gatewayId: 'gw-1' })
   assert.deepEqual(value.added, ['magpie-mcp-gw-1-search'])
+  assert.equal(value.servers, 1)
+  assert.deepEqual(value.skippedServers, ['magpie-web-search'])
   assert.equal(value.restartRequired, true)
   const text = await readFile(patchPath, 'utf8')
   assert.match(text, /magpie-mcp-gw-1-search/)
+  assert.ok(!text.includes('magpie-web-search'), 'replace 模式把独立搜索端点也写进了 patch')
   assert.match(text, /@deepseek-ai\/dsh-mcp-manager\/server/, '没有写成官方 server 行')
   assert.match(text, /serverName: search/)
   assert.match(text, /Bearer \$\{credential:MCP_SEARCH_TOKEN\}/, 'Authorization 没有使用凭据引用：' + text)
@@ -708,6 +1037,105 @@ await check('有管理密钥时优先读 /api/library，且多网关同步互不
   return 'admin 优先 + 网关行隔离 + 行开关'
 })
 
+await check('replace 模式跳过独立搜索端点并清理旧独立行（含仅剩该端点的空同步）', async () => {
+  const replaceHome = await makeHome({
+    gateways: [{ id: 'gw-1', name: 'Replace', baseUrl, apiKey: 'replace-key', enabled: true }],
+    gatewayState: {},
+    refreshSeconds: 300,
+    quotaSeconds: 120,
+  })
+  const patchPath = join(replaceHome, 'profiles', 'desktop', 'cordis.patch.yml')
+  const oldUrl = `http://127.0.0.1:${gateway.port}/mcp/magpie/web-search`
+  const oldRows = [
+    '- insert:',
+    '    - id: magpie-mcp-gw-1-magpie-web-search',
+    '      name: "@deepseek-ai/dsh-mcp-manager/server"',
+    '      config:',
+    '        serverName: magpie-web-search',
+    '        transport: streamable-http',
+    `        url: ${oldUrl}`,
+    '    - id: foreign-mcp',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: foreign',
+    '        transport: streamable-http',
+    '        url: https://elsewhere.test/mcp',
+    '',
+  ].join('\n')
+  await writeFile(patchPath, oldRows, 'utf8')
+  const prevHome = process.env.DSH_HOME
+  const prevProfile = process.env.DSH_PROFILE_DIR
+  try {
+    gateway.state.hubEnabled = false
+    gateway.state.mcpOnlySearch = false
+    const replacePlugin = await boot(replaceHome)
+    const list = await callOp(replacePlugin, 'mcpList', { gatewayId: 'gw-1' })
+    assert.deepEqual(list.servers.map(server => server.name), ['search'])
+    assert.deepEqual(list.skippedServers, ['magpie-web-search'])
+    const value = await callOp(replacePlugin, 'mcpSync', { gatewayId: 'gw-1' })
+    assert.deepEqual(value.added, ['magpie-mcp-gw-1-search'])
+    assert.ok(value.removed.includes('magpie-mcp-gw-1-magpie-web-search'), '旧的独立搜索行未清理：' + JSON.stringify(value))
+    assert.equal(value.servers, 1)
+    assert.deepEqual(value.skippedServers, ['magpie-web-search'])
+    const text = await readFile(patchPath, 'utf8')
+    assert.match(text, /magpie-mcp-gw-1-search/)
+    assert.ok(!text.includes('magpie-mcp-gw-1-magpie-web-search'), '独立搜索行仍在 patch 中')
+    assert.match(text, /foreign-mcp/, '外部行被清掉')
+
+    // Only the skipped endpoint is listed: sync still runs to remove old rows.
+    gateway.state.mcpOnlySearch = true
+    await writeFile(patchPath, oldRows, 'utf8')
+    const only = await callOp(replacePlugin, 'mcpSync', { gatewayId: 'gw-1' })
+    assert.equal(only.servers, 0)
+    assert.deepEqual(only.skippedServers, ['magpie-web-search'])
+    assert.deepEqual(only.added, [])
+    assert.ok(only.removed.includes('magpie-mcp-gw-1-magpie-web-search'), '仅剩搜索端点时空同步未清理旧行：' + JSON.stringify(only))
+    const afterOnly = await readFile(patchPath, 'utf8')
+    assert.ok(!afterOnly.includes('magpie-mcp-gw-1-magpie-web-search'))
+    assert.match(afterOnly, /foreign-mcp/)
+    return `skipped ${value.skippedServers.join(',')} / cleaned ${only.removed.length}`
+  } finally {
+    gateway.state.mcpOnlySearch = false
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfile
+  }
+})
+
+await check('register 模式仍列出并同步独立搜索端点', async () => {
+  const registerHome = await makeHome({
+    gateways: [{ id: 'gw-1', name: 'Register', baseUrl, apiKey: 'register-key', enabled: true }],
+    gatewayState: {},
+    refreshSeconds: 300,
+    quotaSeconds: 120,
+  })
+  const prevHome = process.env.DSH_HOME
+  const prevProfile = process.env.DSH_PROFILE_DIR
+  try {
+    gateway.state.hubEnabled = false
+    gateway.state.mcpOnlySearch = false
+    const registerPlugin = await boot(registerHome, { webSearchMode: 'register' })
+    const list = await callOp(registerPlugin, 'mcpList', { gatewayId: 'gw-1' })
+    assert.deepEqual(list.servers.map(server => server.name), ['search', 'magpie-web-search'])
+    assert.deepEqual(list.skippedServers, [])
+    const value = await callOp(registerPlugin, 'mcpSync', { gatewayId: 'gw-1' })
+    assert.deepEqual(value.added, ['magpie-mcp-gw-1-search', 'magpie-mcp-gw-1-magpie-web-search'])
+    assert.equal(value.servers, 2)
+    assert.deepEqual(value.skippedServers, [])
+    const text = await readFile(join(registerHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8')
+    assert.match(text, /magpie-mcp-gw-1-magpie-web-search/)
+    assert.match(text, /serverName: magpie-web-search/)
+    assert.equal(registerPlugin.credentials.peek('MCP_MAGPIE_WEB_SEARCH_TOKEN'), 'register-key')
+    return `added ${value.added.length}`
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfile
+  }
+})
+
 await check('routeGroups 透传 providerOff，供卡片只统计启用的组成员', async () => {
   const value = await callOp(plugin, 'routeGroups', { gatewayId: 'gw-3' })
   const group = value.groups.find(row => row.id === 'auto/alpha')
@@ -764,7 +1192,9 @@ await check('保存一个可用网关后，它的 MCP 服务自动登记（无�
   const text = await readFile(patchPath, 'utf8')
   assert.match(text, /magpie-mcp-gw-1-search/, 'MCP 行没有自动写入')
   assert.match(text, /@deepseek-ai\/dsh-mcp-manager\/server/, '没有写成官方 server 行')
+  assert.ok(!text.includes('magpie-mcp-gw-1-magpie-web-search'), 'replace 模式自动登记了独立搜索端点')
   assert.equal(fresh.credentials.peek('MCP_SEARCH_TOKEN'), 'auto-key')
+  assert.equal(fresh.credentials.peek('MCP_MAGPIE_WEB_SEARCH_TOKEN'), undefined)
 
   // Provisioning happens once: saving again must not duplicate the row.
   await callOp(fresh, 'saveGateway', { id: 'gw-1', name: 'Auto' })
@@ -874,6 +1304,277 @@ await check('vendorBundle 提供本地控制台资源且不再携带 app.js', as
   assert.ok(typeof bundle.kernel === 'string' && bundle.kernel.length > 100, '缺少 kernel.js')
   assert.ok(typeof bundle.css === 'string' && bundle.css.length > 1000, '缺少控制台样式')
   return `page ${bundle.page.length} / css ${bundle.css.length}`
+})
+
+await check('虚拟 Skill 同步：纯虚拟注册、原因汇总、Bearer 与 ETag/304', async () => {
+  const prevHome = process.env.DSH_HOME
+  const prevProfile = process.env.DSH_PROFILE_DIR
+  gateway.state.libraryEtag = '"virtual-1"'
+  gateway.state.librarySkills = null
+  gateway.state.libraryRequests = 0
+  gateway.state.libraryIfNoneMatch = ''
+  try {
+    const virtualHome = await makeHome({
+      gateways: [{ id: 'gw-1', name: 'Virtual', baseUrl, apiKey: 'virtual-key', enabled: true }],
+      gatewayState: {},
+      refreshSeconds: 300,
+      quotaSeconds: 120,
+    })
+    const virtualPlugin = await boot(virtualHome)
+    const provider = virtualPlugin.skills.providers.get('magpie-gateway')
+    assert.ok(provider, '没有注册全局 magpie-gateway Skill provider')
+    const globalCandidates = await provider.list()
+    assert.deepEqual(globalCandidates.map(row => row.name), ['remote-only', 'shared-skill'])
+    for (const row of globalCandidates) {
+      assert.equal(row.rank, 1000)
+      assert.equal(row.source, 'magpie-gateway')
+      assert.equal(row.provider, 'magpie-gateway')
+      assert.equal(row.path, undefined, '虚拟 Skill 不应带本地 path')
+      assert.deepEqual(row.resourceBase, {
+        kind: 'opaque',
+        description: 'Virtual skill from the Magpie gateway library; only SKILL.md is synced and other bundled files are not available.',
+      })
+    }
+    const detail = await callOp(virtualPlugin, 'skillSync', { force: true })
+    assert.equal(detail.notModified, false)
+    assert.equal(detail.enabled, true)
+    assert.equal(detail.gatewayId, 'gw-1')
+    assert.equal(detail.libraryCount, 6)
+    assert.equal(detail.eligibleCount, 4)
+    assert.equal(detail.skillCount, 2)
+    assert.equal(detail.enabledCount, 2)
+    assert.equal(detail.disabledCount, 0)
+    assert.equal(detail.skippedCount, 3)
+    assert.equal(gateway.state.libraryAuth, 'Bearer virtual-key')
+    assert.equal(gateway.state.libraryIfNoneMatch, '')
+    const remote = detail.skills.find(row => row.name === 'remote-only')
+    assert.ok(remote, '缺少 remote-only')
+    assert.ok(remote.description.includes('Remote skill line one') && remote.description.includes('remote skill line two'))
+    assert.equal(remote.whenToUse, '当需要远程示例时')
+    assert.equal(remote.modelInvocable, true)
+    assert.equal(remote.userInvocable, true)
+    assert.equal(remote.fileCount, 2)
+    const shared = detail.skills.find(row => row.name === 'shared-skill')
+    assert.equal(shared.modelInvocable, false)
+    assert.equal(shared.userInvocable, true)
+    assert.equal(shared.fileCount, 1)
+    assert.ok(detail.skills.every(row => row.enabled === true))
+    assert.deepEqual(detail.skipped, [
+      { name: 'broken-no-skill', reason: '缺少 SKILL.md' },
+      { name: 'broken-frontmatter', reason: '缺少 YAML frontmatter' },
+      { name: '', reason: '技能条目无效' },
+    ])
+    const freshCandidates = await provider.list()
+    const remoteCandidate = freshCandidates.find(row => row.name === 'remote-only')
+    const definition = await provider.get(remoteCandidate)
+    assert.ok(definition, 'provider.get 没有返回定义')
+    assert.equal(definition.content, '# Remote Only\n\nGateway body here.')
+    assert.deepEqual(definition.metadata, { source: 'magpie' })
+    assert.equal(definition.resourceBase.kind, 'opaque')
+    assert.equal(definition.path, undefined)
+    // Pure virtual: nothing written under DSH_HOME/skills or the profile patch.
+    assert.equal(existsSync(join(virtualHome, 'skills')), false, '纯虚拟同步写了 DSH_HOME/skills')
+    assert.equal((await readFile(join(virtualHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8')).trim(), '[]')
+    // Conditional request: 304 with the cached ETag.
+    gateway.state.libraryRequests = 0
+    const cached = await callOp(virtualPlugin, 'skillSync', {})
+    assert.equal(cached.notModified, true)
+    assert.equal(gateway.state.libraryIfNoneMatch, '"virtual-1"')
+    assert.equal(cached.skillCount, 2)
+    // A changed ETag downloads again.
+    gateway.state.libraryEtag = '"virtual-2"'
+    const refreshed = await callOp(virtualPlugin, 'skillSync', {})
+    assert.equal(refreshed.notModified, false)
+    assert.equal(gateway.state.libraryIfNoneMatch, '"virtual-1"')
+    assert.equal(refreshed.skillCount, 2)
+    const status = await callOp(virtualPlugin, 'status')
+    assert.equal(status.skillSync.skillCount, 2)
+    assert.equal(status.skillSync.lastError, '')
+    return `缓存 ${detail.skillCount} / 跳过 ${detail.skippedCount} / 304 命中`
+  } finally {
+    gateway.state.libraryEtag = '"lib-1"'
+    gateway.state.librarySkills = null
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfile
+  }
+})
+
+await check('同名 Skill 逐个选择本地优先/远程优先，只覆盖所选名称', async () => {
+  const prevHome = process.env.DSH_HOME
+  const prevProfile = process.env.DSH_PROFILE_DIR
+  gateway.state.libraryEtag = '"conflict-1"'
+  gateway.state.librarySkills = null
+  try {
+    const conflictHome = await makeHome({
+      gateways: [{ id: 'gw-1', name: 'Conflict', baseUrl, apiKey: 'conflict-key', enabled: true }],
+      gatewayState: {},
+      refreshSeconds: 300,
+      quotaSeconds: 120,
+    })
+    const conflictPlugin = await boot(conflictHome)
+    const globalProvider = conflictPlugin.skills.providers.get('magpie-gateway')
+    assert.ok(globalProvider, '没有全局 provider')
+    conflictPlugin.skills.listRows = [
+      { name: 'shared-skill', provider: 'filesystem', source: 'user-dsh' },
+      { name: 'unrelated-local', provider: 'filesystem', source: 'user-dsh' },
+      { name: 'remote-only', provider: 'magpie-gateway', source: 'magpie-gateway' },
+    ]
+    const listed = await callOp(conflictPlugin, 'skillList')
+    assert.deepEqual(listed.conflicts, [
+      { name: 'shared-skill', localProvider: 'filesystem', localSource: 'user-dsh', choice: 'local-first' },
+    ])
+    const agentA = conflictPlugin.addAgent('agent-a')
+    assert.equal(agentA.layer.providers.has('magpie-gateway'), false)
+    const chosen = await callOp(conflictPlugin, 'setSkillConflictChoice', { name: 'shared-skill', value: 'gateway-first' })
+    assert.equal(chosen.skillSync.conflicts[0].choice, 'gateway-first')
+    assert.equal(chosen.skillSync.activeAgentScopes, 1)
+    const agentProvider = agentA.layer.providers.get('magpie-gateway')
+    assert.ok(agentProvider, '活跃 agent 作用域没有注册覆盖 provider')
+    const agentCandidates = await agentProvider.list()
+    assert.deepEqual(agentCandidates.map(row => row.name), ['shared-skill'])
+    assert.equal(agentCandidates[0].rank, 0)
+    const agentDefinition = await agentProvider.get(agentCandidates[0])
+    assert.equal(agentDefinition.content, '# Shared Skill\n\nGateway body.')
+    assert.equal(agentDefinition.invocation.modelInvocable, false)
+    // Global provider is still the low-priority layer with every skill.
+    const globalList = await globalProvider.list()
+    assert.deepEqual(globalList.map(row => row.name), ['remote-only', 'shared-skill'])
+    assert.ok(globalList.every(row => row.rank === 1000))
+    const saved = JSON.parse(await readFile(join(conflictHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.deepEqual(saved.skillConflictChoices, { 'shared-skill': 'gateway-first' })
+    // A new agent created after the choice receives the override too.
+    const agentB = conflictPlugin.addAgent('agent-b')
+    conflictPlugin.emit('agent/created', { agent: agentB })
+    assert.ok(agentB.layer.providers.has('magpie-gateway'))
+    const bCandidates = await agentB.layer.providers.get('magpie-gateway').list()
+    assert.deepEqual(bCandidates.map(row => row.name), ['shared-skill'])
+    // Switching this one name back to local-first removes every agent override.
+    const localAgain = await callOp(conflictPlugin, 'setSkillConflictChoice', { name: 'shared-skill', value: 'local-first' })
+    assert.equal(localAgain.skillSync.conflicts[0].choice, 'local-first')
+    assert.equal(localAgain.skillSync.activeAgentScopes, 0)
+    assert.equal(agentA.layer.providers.size, 0)
+    assert.equal(agentB.layer.providers.size, 0)
+    const savedLocal = JSON.parse(await readFile(join(conflictHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.deepEqual(savedLocal.skillConflictChoices, {})
+    // Disposed agents lose their override; disabling detaches all and hides the global list.
+    await callOp(conflictPlugin, 'setSkillConflictChoice', { name: 'shared-skill', value: 'gateway-first' })
+    assert.ok(agentA.layer.providers.has('magpie-gateway'))
+    assert.ok(agentB.layer.providers.has('magpie-gateway'))
+    conflictPlugin.emit('agent/disposed', { agent: agentA })
+    assert.equal(agentA.layer.providers.has('magpie-gateway'), false)
+    assert.ok(agentB.layer.providers.has('magpie-gateway'))
+    const disabled = await callOp(conflictPlugin, 'setSkillSyncEnabled', { value: false })
+    assert.equal(disabled.skillSync.enabled, false)
+    assert.equal(disabled.skillSync.activeAgentScopes, 0)
+    assert.equal(agentB.layer.providers.size, 0)
+    assert.deepEqual(await globalProvider.list(), [])
+    const savedDisabled = JSON.parse(await readFile(join(conflictHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.equal(savedDisabled.skillSyncEnabled, false)
+    const enabled = await callOp(conflictPlugin, 'setSkillSyncEnabled', { value: true })
+    assert.equal(enabled.skillSync.enabled, true)
+    assert.equal(enabled.skillSync.skillCount, 2)
+    assert.equal((await globalProvider.list()).length, 2)
+    assert.ok(agentB.layer.providers.has('magpie-gateway'), '重新启用后未恢复 agent 作用域覆盖')
+    return '冲突 1 项，agent 作用域覆盖仅 shared-skill'
+  } finally {
+    gateway.state.libraryEtag = '"lib-1"'
+    gateway.state.librarySkills = null
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfile
+  }
+})
+
+await check('单个 Skill 启用开关：停用不注册且保留同名选择', async () => {
+  const prevHome = process.env.DSH_HOME
+  const prevProfile = process.env.DSH_PROFILE_DIR
+  gateway.state.libraryEtag = '"toggle-1"'
+  gateway.state.librarySkills = null
+  try {
+    const toggleHome = await makeHome({
+      gateways: [{ id: 'gw-1', name: 'Toggle', baseUrl, apiKey: 'toggle-key', enabled: true }],
+      gatewayState: {},
+      refreshSeconds: 300,
+      quotaSeconds: 120,
+    })
+    const togglePlugin = await boot(toggleHome)
+    const globalProvider = togglePlugin.skills.providers.get('magpie-gateway')
+    assert.ok(globalProvider, '没有全局 provider')
+    const listed = await callOp(togglePlugin, 'skillList')
+    assert.equal(listed.enabledCount, 2)
+    assert.equal(listed.disabledCount, 0)
+    assert.ok(listed.skills.every(row => row.enabled === true))
+    const initialCandidates = await globalProvider.list()
+    const sharedCandidate = initialCandidates.find(row => row.name === 'shared-skill')
+    assert.ok(sharedCandidate, '缺少 shared-skill 候选')
+    const agent = togglePlugin.addAgent('agent-toggle')
+    await callOp(togglePlugin, 'setSkillConflictChoice', { name: 'shared-skill', value: 'gateway-first' })
+    assert.equal(agent.layer.providers.has('magpie-gateway'), true, 'gateway-first 未附加 agent 覆盖')
+    assert.deepEqual((await agent.layer.providers.get('magpie-gateway').list()).map(row => row.name), ['shared-skill'])
+    // Disabling an unrelated skill keeps the remaining gateway-first agent override.
+    const remoteOff = await callOp(togglePlugin, 'setSkillEnabled', { name: 'remote-only', enabled: false })
+    assert.equal(remoteOff.skillSync.enabledCount, 1)
+    assert.equal(remoteOff.skillSync.disabledCount, 1)
+    assert.equal(remoteOff.skillSync.activeAgentScopes, 1)
+    assert.deepEqual((await globalProvider.list()).map(row => row.name), ['shared-skill'])
+    assert.deepEqual((await agent.layer.providers.get('magpie-gateway').list()).map(row => row.name), ['shared-skill'])
+    const savedRemoteOff = JSON.parse(await readFile(join(toggleHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.deepEqual(savedRemoteOff.skillDisabled, { 'remote-only': true })
+    const remoteOn = await callOp(togglePlugin, 'setSkillEnabled', { name: 'remote-only', enabled: true })
+    assert.equal(remoteOn.skillSync.enabledCount, 2)
+    assert.equal(remoteOn.skillSync.disabledCount, 0)
+    assert.equal(remoteOn.skillSync.activeAgentScopes, 1)
+    // Disable the gateway-first skill: no registration, agent override detached, choice kept.
+    const sharedOff = await callOp(togglePlugin, 'setSkillEnabled', { name: 'shared-skill', enabled: false })
+    assert.equal(sharedOff.skillSync.enabledCount, 1)
+    assert.equal(sharedOff.skillSync.disabledCount, 1)
+    assert.equal(sharedOff.skillSync.activeAgentScopes, 0)
+    assert.equal(agent.layer.providers.has('magpie-gateway'), false)
+    assert.deepEqual((await globalProvider.list()).map(row => row.name), ['remote-only'])
+    assert.equal(await globalProvider.get(sharedCandidate), undefined, '停用的 Skill 仍能通过旧 candidate 读取')
+    const afterSharedOff = await callOp(togglePlugin, 'skillList')
+    assert.equal(afterSharedOff.skills.find(row => row.name === 'shared-skill').enabled, false)
+    assert.equal(afterSharedOff.skills.find(row => row.name === 'remote-only').enabled, true)
+    const savedSharedOff = JSON.parse(await readFile(join(toggleHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.deepEqual(savedSharedOff.skillDisabled, { 'shared-skill': true })
+    assert.deepEqual(savedSharedOff.skillConflictChoices, { 'shared-skill': 'gateway-first' })
+    // Re-enabling restores the gateway-first agent override and cleans the stored flag.
+    const sharedOn = await callOp(togglePlugin, 'setSkillEnabled', { name: 'shared-skill', enabled: true })
+    assert.equal(sharedOn.skillSync.enabledCount, 2)
+    assert.equal(sharedOn.skillSync.disabledCount, 0)
+    assert.equal(sharedOn.skillSync.activeAgentScopes, 1)
+    assert.deepEqual((await globalProvider.list()).map(row => row.name), ['remote-only', 'shared-skill'])
+    assert.ok(agent.layer.providers.has('magpie-gateway'))
+    assert.deepEqual((await agent.layer.providers.get('magpie-gateway').list()).map(row => row.name), ['shared-skill'])
+    const savedOn = JSON.parse(await readFile(join(toggleHome, 'storages', 'magpie', 'settings.json'), 'utf8'))
+    assert.deepEqual(savedOn.skillDisabled, {})
+    assert.deepEqual(savedOn.skillConflictChoices, { 'shared-skill': 'gateway-first' })
+    let missing = ''
+    try {
+      await callOp(togglePlugin, 'setSkillEnabled', { name: 'no-such-skill', enabled: false })
+    } catch (error) {
+      missing = error.message
+    }
+    assert.match(missing, /没有这个 Skill：no-such-skill/)
+    let badFlag = ''
+    try {
+      await callOp(togglePlugin, 'setSkillEnabled', { name: 'shared-skill', enabled: 'yes' })
+    } catch (error) {
+      badFlag = error.message
+    }
+    assert.match(badFlag, /未知的 Skill 启用开关/)
+    return '停用不注册，重新启用恢复同名覆盖'
+  } finally {
+    gateway.state.libraryEtag = '"lib-1"'
+    gateway.state.librarySkills = null
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = prevProfile
+  }
 })
 
 gateway.server.close()

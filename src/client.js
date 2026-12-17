@@ -1176,6 +1176,9 @@
      */
     const PREF_MCP_SERVERS = 'dsh-magpie-mcp-open'
     const PREF_MCP_ROWS = 'dsh-magpie-mcp-rows-open'
+    const PREF_SKILL_CONFLICTS = 'dsh-magpie-skill-conflicts-open'
+    const PREF_SKILL_SKILLS = 'dsh-magpie-skill-skills-open'
+    const PREF_SKILL_SKIPPED = 'dsh-magpie-skill-skipped-open'
     function readPref(key, fallback) {
       try {
         if (typeof window === 'undefined' || !window.localStorage) return fallback
@@ -1406,6 +1409,9 @@
       const [mcp, setMcp] = react.useState(null)
       const [syncResult, setSyncResult] = react.useState(null)
       const [mcpBusy, setMcpBusy] = react.useState('')
+      const [skillData, setSkillData] = react.useState(null)
+      const [skillBusy, setSkillBusy] = react.useState('')
+      const [skillNotice, setSkillNotice] = react.useState(null)
       const [confirmId, setConfirmId] = react.useState('')
       const [activeId, setActiveId] = react.useState('')
       // Which gateway forms are folded. Absent means "decide from the row": a
@@ -1465,6 +1471,63 @@
       const groupQuotaView = asText(status.groupQuotaView) === 'provider' ? 'provider' : 'whole'
       const saveGroupQuotaView = value => run('groupQuotaView', async () => {
         applyStatus(await call('setGroupQuotaView', { value }))
+      })
+      // Native web search bridge: replace DSH's providers automatically, or
+      // only register the Magpie provider for manual selection.
+      const webSearchMode = asText(status.webSearchMode) === 'register' ? 'register' : 'replace'
+      const saveWebSearchMode = value => run('webSearchMode', async () => {
+        applyStatus(await call('setWebSearchMode', { value }))
+      })
+      // Pure virtual skill sync: the host caches gateway Library skills in
+      // memory and registers only SKILL.md text with ctx.skills. Every
+      // same-name conflict has its own local-first / gateway-first choice.
+      const loadSkillDetail = async () => {
+        setSkillBusy('list')
+        setSkillNotice(null)
+        try {
+          setSkillData(asObject(await call('skillList', {})))
+        } catch (error) {
+          setSkillNotice({ kind: 'error', text: errText(error) })
+        } finally {
+          setSkillBusy('')
+        }
+      }
+      const syncSkillsNow = async () => {
+        setSkillBusy('sync')
+        setSkillNotice(null)
+        try {
+          const value = asObject(await call('skillSync', { force: false }))
+          setSkillData(value)
+          const lastError = asText(value.lastError)
+          setSkillNotice({
+            kind: lastError === '' ? 'ok' : 'warn',
+            text: lastError !== ''
+              ? lastError
+              : value.notModified === true
+                ? pickText('网关 Library 未变化（304），沿用缓存。', 'Gateway Library unchanged (304); cache kept.')
+                : pickText('同步完成：已缓存 ' + fmtCount(value.skillCount) + ' 个虚拟 Skill，跳过 ' + fmtCount(value.skippedCount) + ' 个。', 'Sync finished: ' + fmtCount(value.skillCount) + ' virtual skills cached, ' + fmtCount(value.skippedCount) + ' skipped.'),
+          })
+          void store.loadStatus()
+        } catch (error) {
+          setSkillNotice({ kind: 'error', text: errText(error) })
+        } finally {
+          setSkillBusy('')
+        }
+      }
+      const saveSkillEnabled = next => run('skillSyncEnabled', async () => {
+        const value = await call('setSkillSyncEnabled', { value: next })
+        applyStatus(value)
+        await loadSkillDetail()
+      })
+      const saveSkillChoice = (name, value) => run('skillChoice:' + name, async () => {
+        const payload = await call('setSkillConflictChoice', { name: name, value: value })
+        applyStatus(payload)
+        const next = statusFrom(payload)
+        setSkillData(previous => previous === null ? null : { ...asObject(previous), conflicts: asArray(asObject(next.skillSync).conflicts) })
+      })
+      const saveSkillItemEnabled = (name, enabled) => run('skillEnabled:' + name, async () => {
+        applyStatus(await call('setSkillEnabled', { name: name, enabled: enabled }))
+        await loadSkillDetail()
       })
       // ---- gateways: the list this page edits, and the drafts being typed ----
       const gateways = gatewayRows(status)
@@ -2197,6 +2260,24 @@
             ),
             h(
               'div',
+              { className: 'dsh-magpie-actions', key: 'web-search-mode' },
+              h('span', { className: 'dsh-magpie-field-label' }, pickText('原生搜索桥接', 'Native web search bridge')),
+              h(
+                'select',
+                {
+                  className: 'dsh-magpie-select',
+                  value: webSearchMode,
+                  disabled: blocked,
+                  'aria-label': pickText('网关搜索 MCP 与 DSH 原生搜索的桥接方式', 'How the gateway search MCP bridges to DSH native web search'),
+                  onChange: event => { void saveWebSearchMode(event.target.value) },
+                },
+                h('option', { value: 'replace', key: 'replace' }, pickText('替换原生搜索', 'Replace native search')),
+                h('option', { value: 'register', key: 'register' }, pickText('仅注册 provider', 'Register provider only')),
+              ),
+              h('span', { className: 'dsh-magpie-hint' }, pickText('替换模式让 DSH 的 web_search / web_fetch 直接走网关的 magpie-web-search MCP，无需手动选择；仅注册模式只把它注册为可选 provider。', 'Replace mode makes DSH web_search / web_fetch use the gateway magpie-web-search MCP without manual selection; register-only just registers it as a selectable provider.')),
+            ),
+            h(
+              'div',
               { className: 'dsh-magpie-tabs' },
               tabs.map(entry =>
                 h(
@@ -2476,6 +2557,218 @@
                 syncResult.restartRequired
                   ? h(Alert, { level: 'warn', text: pickText('配置已写入 profile；DSH 通常会自动重载，若连接器未刷新请重启 DSH。', 'Configuration written to the profile; DSH usually reloads it. Restart DSH if the connectors list does not refresh.') })
                   : null,
+              ),
+          ),
+        ),
+      )
+      // ---- D. Magpie Library skills (virtual; no files written) ----
+      const skillSummary = asObject(status.skillSync)
+      const skillDetail = asObject(skillData)
+      const skillEnabled = skillSummary.enabled !== false
+      const skillConflicts = skillData === null ? asArray(skillSummary.conflicts) : asArray(skillDetail.conflicts)
+      const skillRows = asArray(skillDetail.skills)
+      const skillSkipped = asArray(skillDetail.skipped)
+      const skillGatewayName = asText(skillSummary.gatewayName) || asText(skillSummary.gatewayId)
+      const skillLastError = asText(skillSummary.lastError)
+      const skillDisabledCount = asNum(skillSummary.disabledCount) === null ? 0 : asNum(skillSummary.disabledCount)
+      const skillEnabledCount = asNum(skillSummary.enabledCount) === null
+        ? (asNum(skillSummary.skillCount) === null ? null : asNum(skillSummary.skillCount) - skillDisabledCount)
+        : asNum(skillSummary.enabledCount)
+      body.push(
+        h(
+          Card,
+          {
+            key: 'skill',
+            title: pickText('Magpie Skill 虚拟同步', 'Magpie skill virtual sync'),
+            hint: pickText(
+              '把网关 Library 里 agents 含 dsh 的 Skill 以纯虚拟方式接入 DSH：只注册 SKILL.md 正文，不写 DSH_HOME/skills，也不改 profile。同名 Skill 默认本地优先，可在下方逐个改为远程优先（网关覆盖本地）；每个已同步 Skill 也可单独启用或停用。',
+              'Expose skills in the gateway Library whose agents include dsh to DSH virtually: only SKILL.md text is registered, nothing is written to DSH_HOME/skills or the profile. Same-name skills prefer the local copy by default; switch each one to gateway-first (gateway overrides local) below, and enable or disable each synced skill individually.',
+            ),
+            extra: [
+              h(
+                Button,
+                { key: 'list', disabled: skillBusy !== '' || blocked, onClick: () => void loadSkillDetail() },
+                skillBusy === 'list' ? pickText('读取中…', 'Loading…') : pickText('读取 Skill 状态', 'Read skill status'),
+              ),
+              h(
+                Button,
+                { key: 'sync', disabled: skillBusy !== '' || blocked || gateways.length === 0, onClick: () => void syncSkillsNow() },
+                skillBusy === 'sync' ? pickText('同步中…', 'Syncing…') : pickText('立即同步', 'Sync now'),
+              ),
+            ],
+          },
+          h(
+            'div',
+            { className: 'dsh-magpie-fields' },
+            skillNotice === null
+              ? null
+              : h(Alert, { level: skillNotice.kind === 'error' ? 'error' : skillNotice.kind === 'warn' ? 'warn' : 'ok', text: skillNotice.text }),
+            skillLastError === ''
+              ? null
+              : h(Alert, { level: 'warn', text: skillLastError }),
+            h(
+              'div',
+              { className: 'dsh-magpie-actions' },
+              h(Switch, {
+                on: skillEnabled,
+                disabled: blocked || skillBusy !== '',
+                label: skillEnabled ? pickText('停用 Skill 虚拟同步', 'Disable virtual skill sync') : pickText('启用 Skill 虚拟同步', 'Enable virtual skill sync'),
+                onChange: next => void saveSkillEnabled(next),
+              }),
+              h('span', { className: 'dsh-magpie-field-label' }, skillEnabled ? pickText('已启用虚拟 Skill 同步', 'Virtual skill sync enabled') : pickText('已停用虚拟 Skill 同步', 'Virtual skill sync disabled')),
+            ),
+            h(
+              'div',
+              { className: 'dsh-magpie-note' },
+              pickText(
+                '来源网关：' + (skillGatewayName === '' ? '—' : skillGatewayName) +
+                  ' · Library 条目 ' + fmtCount(skillSummary.libraryCount) +
+                  ' · 含 dsh 条目 ' + fmtCount(skillSummary.eligibleCount) +
+                  ' · 已缓存 ' + fmtCount(skillSummary.skillCount) +
+                  ' · 已启用 ' + fmtCount(skillEnabledCount) + ' / 已停用 ' + fmtCount(skillDisabledCount) +
+                  ' · 跳过 ' + fmtCount(skillSummary.skippedCount) +
+                  ' · 活跃 Agent 作用域 ' + fmtCount(skillSummary.activeAgentScopes) +
+                  ' · 最近拉取 ' + stampText(skillSummary.loadedAt) +
+                  ' · 最近检查 ' + stampText(skillSummary.checkedAt) +
+                  (skillSummary.syncing === true ? ' · 正在同步' : ''),
+                'Source gateway: ' + (skillGatewayName === '' ? '—' : skillGatewayName) +
+                  ' · Library entries ' + fmtCount(skillSummary.libraryCount) +
+                  ' · dsh-eligible ' + fmtCount(skillSummary.eligibleCount) +
+                  ' · cached ' + fmtCount(skillSummary.skillCount) +
+                  ' · enabled ' + fmtCount(skillEnabledCount) + ' / disabled ' + fmtCount(skillDisabledCount) +
+                  ' · skipped ' + fmtCount(skillSummary.skippedCount) +
+                  ' · active agent scopes ' + fmtCount(skillSummary.activeAgentScopes) +
+                  ' · last fetch ' + stampText(skillSummary.loadedAt) +
+                  ' · last check ' + stampText(skillSummary.checkedAt) +
+                  (skillSummary.syncing === true ? ' · syncing' : ''),
+              ),
+            ),
+            h(
+              FoldSection,
+              {
+                storageKey: PREF_SKILL_CONFLICTS,
+                title: pickText('同名冲突（' + skillConflicts.length + '）', 'Same-name conflicts (' + skillConflicts.length + ')'),
+                summary: skillConflicts.length === 0 ? pickText('无', 'None') : pickText('逐个选择本地优先 / 远程优先', 'Choose local-first / gateway-first per skill'),
+              },
+              skillConflicts.length === 0
+                ? h('div', { className: 'dsh-magpie-note' }, pickText('没有与本地 Skill 同名的网关 Skill。', 'No gateway skills share a name with a local skill.'))
+                : h(
+                  'div',
+                  { className: 'dsh-magpie-list' },
+                  h(
+                    'div',
+                    { className: 'dsh-magpie-note' },
+                    pickText(
+                      '「本地优先」保留 DSH 原有同名 Skill；「远程优先（网关覆盖本地）」在活跃 Agent 的模型目录与 /名称 调用里用网关虚拟 Skill 覆盖本地。纯虚拟只同步 SKILL.md 正文，其他文件不可读。',
+                      'Local-first keeps DSH\'s own skill of the same name; gateway-first (gateway overrides local) makes active agents\' model catalogue and /name invocation use the gateway virtual skill. Only SKILL.md text is synced; other files stay unreadable.',
+                    ),
+                  ),
+                  skillConflicts.map((item, index) => {
+                    const row = asObject(item)
+                    const name = asText(row.name)
+                    const choice = asText(row.choice) === 'gateway-first' ? 'gateway-first' : 'local-first'
+                    return h(
+                      'div',
+                      { className: 'dsh-magpie-row', key: name === '' ? 'conflict-' + index : name },
+                      h(
+                        'span',
+                        { className: 'dsh-magpie-row-main' },
+                        h('span', { className: 'dsh-magpie-row-name' }, name === '' ? '—' : name),
+                        h(
+                          'span',
+                          { className: 'dsh-magpie-row-sub' },
+                          pickText('本地来源：', 'Local source: ') + (asText(row.localSource) || asText(row.localProvider) || '—'),
+                        ),
+                      ),
+                      h(
+                        'select',
+                        {
+                          className: 'dsh-magpie-select',
+                          value: choice,
+                          disabled: blocked || skillBusy !== '',
+                          'aria-label': pickText('选择 ' + name + ' 的同名冲突策略', 'Policy for same-name skill ' + name),
+                          onChange: event => void saveSkillChoice(name, event.target.value),
+                        },
+                        h('option', { value: 'local-first', key: 'local-first' }, pickText('本地优先', 'Local first')),
+                        h('option', { value: 'gateway-first', key: 'gateway-first' }, pickText('远程优先（网关覆盖本地）', 'Gateway first (override local)')),
+                      ),
+                    )
+                  }),
+                ),
+            ),
+            h(
+              FoldSection,
+              {
+                storageKey: PREF_SKILL_SKILLS,
+                title: pickText('已同步 Skill（' + skillRows.length + '）', 'Synced skills (' + skillRows.length + ')'),
+                summary: skillData === null
+                  ? pickText('尚未读取明细', 'Detail not loaded')
+                  : pickText('已启用 ' + fmtCount(skillEnabledCount) + ' / 已停用 ' + fmtCount(skillDisabledCount), 'Enabled ' + fmtCount(skillEnabledCount) + ' / disabled ' + fmtCount(skillDisabledCount)),
+              },
+              skillData === null
+                ? h('div', { className: 'dsh-magpie-note' }, pickText('点「读取 Skill 状态」查看当前缓存的虚拟 Skill 与跳过原因。', 'Click "Read skill status" to inspect cached virtual skills and skip reasons.'))
+                : skillRows.length === 0
+                  ? h('div', { className: 'dsh-magpie-note' }, pickText('当前没有缓存的虚拟 Skill。', 'No virtual skills are cached.'))
+                  : h(
+                    'div',
+                    { className: 'dsh-magpie-list' },
+                    skillRows.map((item, index) => {
+                      const row = asObject(item)
+                      const name = asText(row.name)
+                      const enabled = row.enabled !== false
+                      return h(
+                        'div',
+                        { className: 'dsh-magpie-row' + (enabled ? '' : ' is-off'), key: name === '' ? 'skill-' + index : name },
+                        h(
+                          'span',
+                          { className: 'dsh-magpie-row-main' },
+                          h(
+                            'span',
+                            { className: 'dsh-magpie-row-name' },
+                            name === '' ? '—' : name,
+                            enabled ? null : h('span', { className: 'dsh-magpie-tag' }, pickText('已停用', 'Disabled')),
+                            row.modelInvocable === false ? h('span', { className: 'dsh-magpie-tag' }, pickText('仅用户调用', 'User only')) : null,
+                            row.userInvocable === false ? h('span', { className: 'dsh-magpie-tag' }, pickText('仅模型调用', 'Model only')) : null,
+                            asNum(row.fileCount) === null ? null : h('span', { className: 'dsh-magpie-tag' }, pickText('库内 ' + fmtCount(row.fileCount) + ' 个文件', fmtCount(row.fileCount) + ' files in library')),
+                          ),
+                          h('span', { className: 'dsh-magpie-row-sub' }, asText(row.description) === '' ? '—' : asText(row.description)),
+                        ),
+                        h(Switch, {
+                          on: enabled,
+                          disabled: blocked || skillBusy !== '' || name === '',
+                          label: (enabled ? pickText('停用 ', 'Disable ') : pickText('启用 ', 'Enable ')) + (name === '' ? 'skill' : name),
+                          onChange: next => void saveSkillItemEnabled(name, next),
+                        }),
+                      )
+                    }),
+                  ),
+            ),
+            skillSkipped.length === 0
+              ? null
+              : h(
+                FoldSection,
+                {
+                  storageKey: PREF_SKILL_SKIPPED,
+                  title: pickText('跳过（' + skillSkipped.length + '）', 'Skipped (' + skillSkipped.length + ')'),
+                  summary: pickText('未注册到 DSH', 'Not registered in DSH'),
+                },
+                h(
+                  'div',
+                  { className: 'dsh-magpie-list' },
+                  skillSkipped.map((item, index) => {
+                    const row = asObject(item)
+                    return h(
+                      'div',
+                      { className: 'dsh-magpie-row', key: 'skipped-' + index },
+                      h(
+                        'span',
+                        { className: 'dsh-magpie-row-main' },
+                        h('span', { className: 'dsh-magpie-row-name' }, asText(row.name) || '—'),
+                        h('span', { className: 'dsh-magpie-row-sub' }, asText(row.reason) === '' ? '—' : asText(row.reason)),
+                      ),
+                    )
+                  }),
+                ),
               ),
           ),
         ),
