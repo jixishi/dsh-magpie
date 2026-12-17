@@ -30,3 +30,6 @@ probe-*.ps1
 
 # agent memory state, not part of the plugin
 .mnemon/
+
+# local notes stay out of the repository
+HANDOVER.md
